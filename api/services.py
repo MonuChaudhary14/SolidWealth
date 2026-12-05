@@ -13,7 +13,12 @@ from django.utils import timezone
 
 from .models import EmailSubscriber, MarketSnapshot
 
-DAILY_EMAIL_SUBJECT = "Your daily Solid Wealth update"
+DAILY_EMAIL_SUBJECT = "Solid Wealth Daily Report"
+
+
+def build_daily_email_subject(report_date=None):
+    report_date = report_date or timezone.localdate()
+    return f"{DAILY_EMAIL_SUBJECT} – {report_date.strftime('%d %b %Y')}"
 AMFI_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 logger = logging.getLogger(__name__)
 MARKET_TICKERS = {
@@ -370,7 +375,7 @@ def send_daily_subscription_emails():
                 subscriber, nav_rows=nav_rows, report_date=report_date
             )
             send_mail(
-                subject=DAILY_EMAIL_SUBJECT,
+                subject=build_daily_email_subject(report_date),
                 message=plain_message,
                 html_message=html_message,
                 from_email=None,

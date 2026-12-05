@@ -176,7 +176,9 @@ class DailyEmailCommandTests(TestCase):
         call_command("send_daily_subscription_emails")
 
         self.assertEqual(len(mail.outbox), 1)
-        self.assertEqual(mail.outbox[0].subject, "Your daily Solid Wealth update")
+        self.assertTrue(
+            mail.outbox[0].subject.startswith("Solid Wealth Daily Report – ")
+        )
         self.assertIn("John", mail.outbox[0].body)
         self.assertIn("report dated", mail.outbox[0].body)
         self.assertIn("NAV Snapshot", mail.outbox[0].body)

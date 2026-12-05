@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
+from email.utils import formataddr, parseaddr
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -155,7 +156,14 @@ CRONJOBS = [
 EMAIL_BACKEND = os.getenv(
     "EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend"
 )
+EMAIL_FROM_NAME = os.getenv("EMAIL_FROM_NAME", "Solid Wealth Daily Report")
 DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL")
+# Add a display name so inboxes show "Solid Wealth Daily Report" instead of
+# the local part of the address. Skipped if the env value already has a name.
+if DEFAULT_FROM_EMAIL and EMAIL_FROM_NAME:
+    _from_name, _from_addr = parseaddr(DEFAULT_FROM_EMAIL)
+    if _from_addr and not _from_name:
+        DEFAULT_FROM_EMAIL = formataddr((EMAIL_FROM_NAME, _from_addr))
 EMAIL_HOST = os.getenv("EMAIL_HOST")
 EMAIL_PORT = int(os.getenv("EMAIL_PORT", "587")) if os.getenv("EMAIL_PORT") else 587
 EMAIL_HOST_USER = os.getenv("EMAIL_HOST_USER")
