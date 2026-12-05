@@ -73,6 +73,9 @@ class EmailSubscriberSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
         read_only_fields = ["id", "is_active", "created_at", "updated_at"]
+        # The API upserts by email, so drop the auto-added unique check that
+        # would reject re-subscribing with an existing email (400).
+        extra_kwargs = {"email": {"validators": []}}
 
 
 class NavCompanySchemeSerializer(serializers.Serializer):

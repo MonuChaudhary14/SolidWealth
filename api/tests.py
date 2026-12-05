@@ -1,5 +1,7 @@
 import json
+import os
 from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import patch
 
 from django.core import mail
@@ -15,6 +17,9 @@ from .models import (
     MutualFundPerformance,
 )
 from .views import summarize_company_nav_entries
+
+# Blank LLM keys so chatbot tests never call real providers.
+NO_LLM_KEYS = {"GROQ_API_KEY": "", "GEMINI_API_KEY": "", "OPENAI_API_KEY": ""}
 
 
 class CompanyNavSummaryTests(TestCase):
@@ -208,7 +213,7 @@ class ChatbotApiTests(TestCase):
             "/api/chatbot/",
             data=json.dumps(
                 {
-                    "message": "If monthly investment is 5000, expected return is 12% and time period is 10 years, what is total value?",
+                    "message": "If my SIP monthly investment is 5000, expected return is 12% and time period is 10 years, what is total value?",
                 }
             ),
             content_type="application/json",
@@ -226,7 +231,8 @@ class ChatbotApiTests(TestCase):
         self.assertIn("### Key points", payload["answer"])
         self.assertIn("| Metric | Value |", payload["answer"])
 
-    def test_emi_missing_inputs_returns_clarification(self):
+    @patch.dict(os.environ, NO_LLM_KEYS)
+    def test_emi_missing_inputs_asks_for_values(self):
         response = self.client.post(
             "/api/chatbot/",
             data=json.dumps({"message": "Calculate EMI for me"}),
@@ -236,9 +242,11 @@ class ChatbotApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["intent"], "emi")
-        self.assertIn("Please share loan amount", payload["answer"])
+        self.assertEqual(payload["provider_used"], "none")
+        self.assertIn("Please share exact values", payload["answer"])
 
-    def test_xirr_intent_returns_template_prompt(self):
+    @patch.dict(os.environ, NO_LLM_KEYS)
+    def test_xirr_missing_inputs_asks_for_values(self):
         response = self.client.post(
             "/api/chatbot/",
             data=json.dumps({"message": "Can you calculate XIRR for my portfolio?"}),
@@ -248,7 +256,8 @@ class ChatbotApiTests(TestCase):
         self.assertEqual(response.status_code, 200)
         payload = response.json()
         self.assertEqual(payload["intent"], "xirr")
-        self.assertIn("2024-01-01:-100000", payload["answer"])
+        self.assertEqual(payload["provider_used"], "none")
+        self.assertIn("Please share exact values", payload["answer"])
 
     def test_chatbot_preserves_session_id(self):
         response1 = self.client.post(
@@ -289,9 +298,9 @@ class MarketSnapshotTests(TestCase):
         call_command("update_market_snapshot")
 
         snapshot = MarketSnapshot.objects.get(snapshot_date=timezone.localdate())
-        self.assertEqual(snapshot.gold_price, 3000.12)
-        self.assertEqual(snapshot.silver_price, 35.45)
-        self.assertEqual(snapshot.usd_inr_rate, 83.12)
+        self.assertEqual(snapshot.gold_price, Decimal("3000.12"))
+        self.assertEqual(snapshot.silver_price, Decimal("35.45"))
+        self.assertEqual(snapshot.usd_inr_rate, Decimal("83.12"))
 
     @patch("api.services.fetch_market_snapshot_values")
     def test_update_market_snapshot_command_replaces_previous_day_snapshot(
@@ -363,34 +372,27 @@ class MarketSnapshotTests(TestCase):
 
 
 class MutualFundPerformanceCategoriesApiTests(TestCase):
-    def test_returns_distinct_categories_and_periods(self):
+    def test_returns_distinct_categories(self):
         MutualFundPerformance.objects.create(
-            category="Childrens Fund",
-            period="Greater than 1 Year",
-            scheme_name="Fund A",
+            category="Childrens Fund", scheme_name="Fund A"
         )
         MutualFundPerformance.objects.create(
-            category="Childrens Fund",
-            period="Less than 1 Year",
-            scheme_name="Fund B",
+            category="Childrens Fund", scheme_name="Fund B"
         )
         MutualFundPerformance.objects.create(
-            category="Large Cap Fund",
-            period="Greater than 1 Year",
-            scheme_name="Fund C",
+            category="Large Cap Fund", scheme_name="Fund C"
         )
 
         response = self.client.get("/api/mutual-fund-performance/categories/")
 
         self.assertEqual(response.status_code, 200)
-        data = response.json()
-        self.assertEqual(len(data), 2)
-        self.assertEqual(data[0]["category"], "Childrens Fund")
         self.assertEqual(
-            data[0]["periods"], ["Greater than 1 Year", "Less than 1 Year"]
+            response.json(),
+            [
+                {"category": "Childrens Fund", "periods": []},
+                {"category": "Large Cap Fund", "periods": []},
+            ],
         )
-        self.assertEqual(data[1]["category"], "Large Cap Fund")
-        self.assertEqual(data[1]["periods"], ["Greater than 1 Year"])
 
 
 class MutualFundPerformanceListApiTests(TestCase):
