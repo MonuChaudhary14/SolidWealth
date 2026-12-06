@@ -597,3 +597,18 @@ class WeeklyAndMonthlyEmailTests(TestCase):
         self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
 
 
+class PrometheusUserMetricsTests(TestCase):
+    def test_metrics_endpoint_exposes_new_and_active_users(self):
+        from django.contrib.auth import get_user_model
+
+        User = get_user_model()
+        User.objects.create_user(username="u1", password="p1", is_active=True)
+        User.objects.create_user(username="u2", password="p2", is_active=False)
+
+        response = self.client.get("/metrics")
+        self.assertEqual(response.status_code, 200)
+        body = response.content.decode("utf-8")
+        self.assertIn("solidwealth_new_users_24h 2.0", body)
+        self.assertIn("solidwealth_active_users 1.0", body)
+
+
