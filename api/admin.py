@@ -22,9 +22,26 @@ class NavEntryAdmin(admin.ModelAdmin):
 
 @admin.register(EmailSubscriber)
 class EmailSubscriberAdmin(admin.ModelAdmin):
-    list_display = ("name", "email", "mobile_number", "source", "is_active", "created_at")
+    list_display = (
+        "name",
+        "email",
+        "mobile_number",
+        "source",
+        "is_active",
+        "receive_daily",
+        "receive_weekly",
+        "receive_monthly",
+        "created_at",
+    )
     search_fields = ("name", "email", "mobile_number", "source")
-    list_filter = ("source", "is_active", "created_at")
+    list_filter = (
+        "source",
+        "is_active",
+        "receive_daily",
+        "receive_weekly",
+        "receive_monthly",
+        "created_at",
+    )
 
 
 @admin.register(BlogPost)

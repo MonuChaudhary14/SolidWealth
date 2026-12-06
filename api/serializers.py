@@ -69,6 +69,9 @@ class EmailSubscriberSerializer(serializers.ModelSerializer):
             "source",
             "interests",
             "is_active",
+            "receive_daily",
+            "receive_weekly",
+            "receive_monthly",
             "created_at",
             "updated_at",
         ]

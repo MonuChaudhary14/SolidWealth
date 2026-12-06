@@ -472,3 +472,128 @@ class MarketSummaryApiTests(TestCase):
         self.assertEqual(data["asset"]["name"], "NIFTY 50")
         self.assertEqual(data["asset"]["symbol"], "^NSEI")
 
+
+class WeeklyAndMonthlyEmailTests(TestCase):
+    def setUp(self):
+        today = timezone.localdate()
+        MarketSnapshot.objects.create(
+            snapshot_date=today - timedelta(days=30),
+            nifty_50_value=Decimal("24000.00"),
+            sensex_value=Decimal("80000.00"),
+            gold_price=Decimal("2500.00"),
+        )
+        MarketSnapshot.objects.create(
+            snapshot_date=today - timedelta(days=7),
+            nifty_50_value=Decimal("25000.00"),
+            sensex_value=Decimal("82000.00"),
+            gold_price=Decimal("2600.00"),
+        )
+        MarketSnapshot.objects.create(
+            snapshot_date=today,
+            nifty_50_value=Decimal("25500.00"),
+            sensex_value=Decimal("83640.00"),
+            gold_price=Decimal("2652.00"),
+        )
+        MutualFundPerformance.objects.create(
+            category="Equity: Large Cap",
+            scheme_name="Alpha Bluechip Fund",
+            return_1w=Decimal("2.45"),
+            return_1m=Decimal("6.80"),
+            return_3m=Decimal("12.10"),
+            return_1yr=Decimal("24.50"),
+        )
+        BlogPost.objects.create(
+            heading="SIP Strategy for Volatile Markets",
+            small_content="Stay disciplined with monthly SIPs.",
+            full_content="Full article body.",
+            blog_type="Mutual Funds",
+        )
+
+    def test_daily_opt_in_automatically_enables_weekly_and_monthly(self):
+        sub = EmailSubscriber.objects.create(
+            name="Daily User",
+            email="daily@example.com",
+            receive_daily=True,
+            receive_weekly=False,
+            receive_monthly=False,
+        )
+        self.assertTrue(sub.receive_daily)
+        self.assertTrue(sub.receive_weekly)
+        self.assertTrue(sub.receive_monthly)
+
+        response = self.client.post(
+            "/api/subscribers/",
+            data=json.dumps(
+                {
+                    "name": "Weekly Only",
+                    "email": "weekly@example.com",
+                    "receive_daily": False,
+                    "receive_weekly": True,
+                    "receive_monthly": False,
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 201)
+        weekly_sub = EmailSubscriber.objects.get(email="weekly@example.com")
+        self.assertFalse(weekly_sub.receive_daily)
+        self.assertTrue(weekly_sub.receive_weekly)
+        self.assertFalse(weekly_sub.receive_monthly)
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        DEFAULT_FROM_EMAIL="Solid Wealth <noreply@solidwealthindia.com>",
+    )
+    @patch("api.services._fetch_amfi_nav_snapshot")
+    def test_weekly_and_monthly_digests_respect_preferences_and_render_content(
+        self, mock_nav
+    ):
+        mock_nav.return_value = [
+            {
+                "company_name": "HDFC Mutual Fund",
+                "scheme_name": "HDFC Top 100 Fund - Regular - Growth",
+                "nav": "1120.50",
+            }
+        ]
+        EmailSubscriber.objects.create(
+            name="All Cadences",
+            email="all@example.com",
+            receive_daily=True,
+        )
+        EmailSubscriber.objects.create(
+            name="Weekly Only",
+            email="weekly@example.com",
+            receive_daily=False,
+            receive_weekly=True,
+            receive_monthly=False,
+        )
+        EmailSubscriber.objects.create(
+            name="Monthly Only",
+            email="monthly@example.com",
+            receive_daily=False,
+            receive_weekly=False,
+            receive_monthly=True,
+        )
+
+        mail.outbox.clear()
+        call_command("send_weekly_subscription_emails")
+        self.assertEqual(len(mail.outbox), 2)
+        weekly_recipients = {m.to[0] for m in mail.outbox}
+        self.assertEqual(weekly_recipients, {"all@example.com", "weekly@example.com"})
+        self.assertIn("Solid Wealth Weekly Digest", mail.outbox[0].subject)
+        self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
+        self.assertIn("SIP Strategy for Volatile Markets", mail.outbox[0].body)
+        self.assertIn("HDFC Mutual Fund", mail.outbox[0].body)
+
+        mail.outbox.clear()
+        call_command("send_monthly_subscription_emails")
+        self.assertEqual(len(mail.outbox), 2)
+        monthly_recipients = {m.to[0] for m in mail.outbox}
+        self.assertEqual(
+            monthly_recipients, {"all@example.com", "monthly@example.com"}
+        )
+        self.assertIn("Solid Wealth Monthly Wrap", mail.outbox[0].subject)
+        self.assertIn("30-Day Comparison", mail.outbox[0].body)
+        self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
+
+

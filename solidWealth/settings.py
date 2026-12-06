@@ -152,6 +152,16 @@ CRONJOBS = [
         "django.core.management.call_command",
         ["send_daily_subscription_emails"],
     ),
+    (
+        "0 2 * * 1",
+        "django.core.management.call_command",
+        ["send_weekly_subscription_emails"],
+    ),
+    (
+        "15 2 1 * *",
+        "django.core.management.call_command",
+        ["send_monthly_subscription_emails"],
+    ),
 ]
 EMAIL_BACKEND = os.getenv(
     "EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend"

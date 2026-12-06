@@ -41,6 +41,9 @@ class EmailSubscriber(models.Model):
     source = models.CharField(max_length=100, blank=True, null=True, db_index=True)
     interests = models.JSONField(default=list, blank=True)
     is_active = models.BooleanField(default=True)
+    receive_daily = models.BooleanField(default=True)
+    receive_weekly = models.BooleanField(default=True)
+    receive_monthly = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -57,6 +60,9 @@ class EmailSubscriber(models.Model):
             self.source = self.source.strip() or None
         if not isinstance(self.interests, list):
             self.interests = []
+        if self.receive_daily:
+            self.receive_weekly = True
+            self.receive_monthly = True
         super().save(*args, **kwargs)
 
     def __str__(self):

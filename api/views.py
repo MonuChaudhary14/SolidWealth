@@ -769,6 +769,9 @@ class EmailSubscriberCreateAPIView(APIView):
             mobile_number=serializer.validated_data.get("mobile_number"),
             source=serializer.validated_data.get("source"),
             interests=serializer.validated_data.get("interests"),
+            receive_daily=serializer.validated_data.get("receive_daily"),
+            receive_weekly=serializer.validated_data.get("receive_weekly"),
+            receive_monthly=serializer.validated_data.get("receive_monthly"),
         )
         response_serializer = EmailSubscriberSerializer(subscriber)
         return Response(

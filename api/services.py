@@ -5,20 +5,34 @@ import re
 import uuid
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from email.utils import formataddr, parseaddr
 
 import requests
+from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
 from django.utils import timezone
 
-from .models import EmailSubscriber, MarketSnapshot
+from .models import BlogPost, EmailSubscriber, MarketSnapshot, MutualFundPerformance
 
 DAILY_EMAIL_SUBJECT = "Solid Wealth Daily Report"
+WEEKLY_EMAIL_SUBJECT = "Solid Wealth Weekly Digest"
+MONTHLY_EMAIL_SUBJECT = "Solid Wealth Monthly Wrap"
 
 
 def build_daily_email_subject(report_date=None):
     report_date = report_date or timezone.localdate()
     return f"{DAILY_EMAIL_SUBJECT} – {report_date.strftime('%d %b %Y')}"
+
+
+def build_weekly_email_subject(report_date=None):
+    report_date = report_date or timezone.localdate()
+    return f"{WEEKLY_EMAIL_SUBJECT} – {report_date.strftime('%d %b %Y')}"
+
+
+def build_monthly_email_subject(report_date=None):
+    report_date = report_date or timezone.localdate()
+    return f"{MONTHLY_EMAIL_SUBJECT} – {report_date.strftime('%B %Y')}"
 AMFI_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 logger = logging.getLogger(__name__)
 MARKET_TICKERS = {
@@ -243,7 +257,16 @@ def upsert_market_snapshot(snapshot_date=None):
         )
     return snapshot, created
 
-def upsert_subscriber(name, email, mobile_number=None, source=None, interests=None):
+def upsert_subscriber(
+    name,
+    email,
+    mobile_number=None,
+    source=None,
+    interests=None,
+    receive_daily=None,
+    receive_weekly=None,
+    receive_monthly=None,
+):
     defaults = {
         "name": (name or "").strip(),
         "mobile_number": (
@@ -255,6 +278,15 @@ def upsert_subscriber(name, email, mobile_number=None, source=None, interests=No
         defaults["source"] = (source or "").strip() or None
     if interests is not None:
         defaults["interests"] = interests if isinstance(interests, list) else []
+    if receive_daily is not None:
+        defaults["receive_daily"] = bool(receive_daily)
+    if receive_weekly is not None:
+        defaults["receive_weekly"] = bool(receive_weekly)
+    if receive_monthly is not None:
+        defaults["receive_monthly"] = bool(receive_monthly)
+    if defaults.get("receive_daily"):
+        defaults["receive_weekly"] = True
+        defaults["receive_monthly"] = True
 
     subscriber, created = EmailSubscriber.objects.update_or_create(
         email=(email or "").strip().lower(),
@@ -341,12 +373,70 @@ def build_daily_email_html(subscriber, nav_rows=None, report_date=None):
     )
 
 
-def send_daily_subscription_emails():
-    subscribers = EmailSubscriber.objects.filter(is_active=True).order_by(
-        "name", "email"
-    )
+def _build_from_email(display_name):
+    default_from = getattr(settings, "DEFAULT_FROM_EMAIL", None) or ""
+    _, addr = parseaddr(default_from)
+    if addr and display_name:
+        return formataddr((display_name, addr))
+    return default_from or None
+
+
+def _get_email_logger():
+    email_logger = logging.getLogger("solidwealth.email_sender")
+    log_path = os.getenv("EMAIL_LOG_FILE")
+    if log_path and not email_logger.handlers:
+        try:
+            os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        except Exception:
+            pass
+        fh = logging.FileHandler(log_path)
+        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        email_logger.addHandler(fh)
+        email_logger.setLevel(logging.INFO)
+    return email_logger
+
+
+def _send_email_batch(
+    subscribers,
+    subject,
+    build_plain_fn,
+    build_html_fn,
+    from_name=None,
+    tag="DAILY",
+):
     sent_count = 0
     failed_count = 0
+    from_email = _build_from_email(from_name) if from_name else None
+    email_logger = _get_email_logger()
+    total_count = subscribers.count()
+
+    for subscriber in subscribers:
+        try:
+            send_mail(
+                subject=subject,
+                message=build_plain_fn(subscriber),
+                html_message=build_html_fn(subscriber),
+                from_email=from_email,
+                recipient_list=[subscriber.email],
+                fail_silently=False,
+            )
+            sent_count += 1
+            email_logger.info("SENT [%s] %s", tag, subscriber.email)
+        except Exception:
+            failed_count += 1
+            email_logger.exception("FAILED [%s] %s", tag, subscriber.email)
+
+    return {
+        "total": total_count,
+        "sent": sent_count,
+        "failed": failed_count,
+    }
+
+
+def send_daily_subscription_emails():
+    subscribers = EmailSubscriber.objects.filter(
+        is_active=True, receive_daily=True
+    ).order_by("name", "email")
     report_date = timezone.localdate()
 
     try:
@@ -354,47 +444,420 @@ def send_daily_subscription_emails():
     except Exception:
         nav_rows = []
 
-    logger = logging.getLogger("solidwealth.email_sender")
-    log_path = os.getenv("EMAIL_LOG_FILE")
-    if log_path and not logger.handlers:
-        try:
-            os.makedirs(os.path.dirname(log_path), exist_ok=True)
-        except Exception:
-            pass
-        fh = logging.FileHandler(log_path)
-        fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-        logger.addHandler(fh)
-        logger.setLevel(logging.INFO)
+    return _send_email_batch(
+        subscribers=subscribers,
+        subject=build_daily_email_subject(report_date),
+        build_plain_fn=lambda sub: build_daily_email_body(
+            sub, nav_rows=nav_rows, report_date=report_date
+        ),
+        build_html_fn=lambda sub: build_daily_email_html(
+            sub, nav_rows=nav_rows, report_date=report_date
+        ),
+        from_name=DAILY_EMAIL_SUBJECT,
+        tag="DAILY",
+    )
 
-    for subscriber in subscribers:
-        try:
-            plain_message = build_daily_email_body(
-                subscriber, nav_rows=nav_rows, report_date=report_date
-            )
-            html_message = build_daily_email_html(
-                subscriber, nav_rows=nav_rows, report_date=report_date
-            )
-            send_mail(
-                subject=build_daily_email_subject(report_date),
-                message=plain_message,
-                html_message=html_message,
-                from_email=None,
-                recipient_list=[subscriber.email],
-                fail_silently=False,
-            )
-            sent_count += 1
-            if logger:
-                logger.info("SENT %s", subscriber.email)
-        except Exception:
-            failed_count += 1
-            if logger:
-                logger.exception("FAILED %s", subscriber.email)
 
+DIGEST_MARKET_METRICS = [
+    ("nifty_50_value", "Nifty 50"),
+    ("sensex_value", "Sensex"),
+    ("gold_price", "Gold"),
+    ("silver_price", "Silver"),
+    ("crude_oil_price", "Crude Oil"),
+    ("bitcoin_price", "Bitcoin"),
+    ("usd_inr_rate", "USD/INR"),
+]
+
+
+def _get_market_comparison(days_back, report_date=None):
+    report_date = report_date or timezone.localdate()
+    latest = (
+        MarketSnapshot.objects.filter(snapshot_date__lte=report_date)
+        .order_by("-snapshot_date")
+        .first()
+    )
+    if not latest:
+        return []
+
+    target_date = report_date - timedelta(days=days_back)
+    previous = (
+        MarketSnapshot.objects.filter(snapshot_date__lte=target_date)
+        .order_by("-snapshot_date")
+        .first()
+    )
+    if not previous:
+        previous = (
+            MarketSnapshot.objects.filter(snapshot_date__lt=latest.snapshot_date)
+            .order_by("snapshot_date")
+            .first()
+        )
+
+    rows = []
+    for field_name, label in DIGEST_MARKET_METRICS:
+        cur_val = getattr(latest, field_name)
+        if cur_val is None:
+            continue
+        prev_val = getattr(previous, field_name) if previous else None
+        change_pct = None
+        if prev_val is not None and prev_val != 0:
+            change_pct = ((cur_val - prev_val) / prev_val) * Decimal("100")
+        rows.append(
+            {
+                "label": label,
+                "current": f"{cur_val:,.2f}",
+                "previous": f"{prev_val:,.2f}" if prev_val is not None else "—",
+                "change_pct": (
+                    f"{change_pct:+.2f}%" if change_pct is not None else "—"
+                ),
+                "is_positive": change_pct >= 0 if change_pct is not None else None,
+            }
+        )
+    return rows
+
+
+def _get_top_funds(return_field, limit=5):
+    qs = MutualFundPerformance.objects.filter(
+        **{f"{return_field}__isnull": False}
+    ).order_by(f"-{return_field}", "scheme_name")[:limit]
+
+    funds = []
+    for fund in qs:
+        ret_val = getattr(fund, return_field)
+        funds.append(
+            {
+                "scheme_name": fund.scheme_name,
+                "category": fund.category,
+                "return_pct": f"{ret_val:+.2f}%" if ret_val is not None else "—",
+                "return_3m": (
+                    f"{fund.return_3m:+.2f}%" if fund.return_3m is not None else "—"
+                ),
+                "return_1yr": (
+                    f"{fund.return_1yr:+.2f}%" if fund.return_1yr is not None else "—"
+                ),
+            }
+        )
+    return funds
+
+
+def _get_recent_blogs(days_back, limit=3, report_date=None):
+    report_date = report_date or timezone.localdate()
+    cutoff = report_date - timedelta(days=days_back)
+    blogs = list(
+        BlogPost.objects.filter(created_at__date__gte=cutoff).order_by(
+            "-created_at", "-id"
+        )[:limit]
+    )
+    if not blogs:
+        blogs = list(BlogPost.objects.order_by("-created_at", "-id")[:limit])
+    return [
+        {
+            "heading": b.heading,
+            "blog_type": b.blog_type,
+            "summary": b.small_content,
+        }
+        for b in blogs
+    ]
+
+
+def _build_digest_body(
+    subscriber,
+    intro_line,
+    period_label,
+    return_label,
+    market_rows,
+    fund_rows,
+    blogs,
+    nav_rows,
+):
+    name = subscriber.name or "there"
+    lines = [
+        f"Hello {name},",
+        "",
+        intro_line,
+        "",
+        f"1. Market Snapshot ({period_label}):",
+    ]
+    if market_rows:
+        for r in market_rows:
+            lines.append(
+                f"- {r['label']}: {r['current']} ({r['change_pct']} vs {r['previous']})"
+            )
+    else:
+        lines.append("- No market snapshot data available.")
+
+    lines.extend(["", f"2. Top Mutual Funds ({return_label}):"])
+    if fund_rows:
+        for f in fund_rows:
+            lines.append(
+                f"- {f['scheme_name']} [{f['category']}]: {f['return_pct']}"
+            )
+    else:
+        lines.append("- No mutual fund performance data available.")
+
+    lines.extend(["", "3. Latest Blog Highlights:"])
+    if blogs:
+        for b in blogs:
+            lines.append(f"- [{b['blog_type']}] {b['heading']}: {b['summary']}")
+    else:
+        lines.append("- No blog posts available.")
+
+    lines.extend(["", "4. NAV Highlights (Top 5 AMCs):"])
+    lines.extend(_format_nav_snapshot_lines(nav_rows))
+    lines.extend(
+        [
+            "",
+            "Visit SolidWealth: https://solidwealthindia.com/",
+            "",
+            "Regards,",
+            "Solid Wealth Team",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _build_digest_html(
+    subscriber,
+    header_title,
+    intro_html,
+    period_label,
+    return_label,
+    market_rows,
+    fund_rows,
+    blogs,
+    nav_rows,
+    include_extra_returns=False,
+):
+    name = html.escape(subscriber.name or "there")
+
+    if market_rows:
+        market_html = "\n".join(
+            (
+                "<tr>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(r['label'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(r['current'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(r['previous'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;font-weight:700;color:{'#15803d' if r['is_positive'] else ('#b91c1c' if r['is_positive'] is False else '#444')};'>{html.escape(r['change_pct'])}</td>"
+                "</tr>"
+            )
+            for r in market_rows
+        )
+    else:
+        market_html = "<tr><td colspan='4' style='padding:10px;color:#666;text-align:center;'>No market snapshot data available.</td></tr>"
+
+    extra_th = (
+        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>3M</th>"
+        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>1Y</th>"
+        if include_extra_returns
+        else ""
+    )
+    fund_colspan = 5 if include_extra_returns else 3
+    if fund_rows:
+        fund_html = "\n".join(
+            (
+                "<tr>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(f['scheme_name'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;color:#555;'>{html.escape(f['category'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;font-weight:700;color:#15803d;'>{html.escape(f['return_pct'])}</td>"
+                + (
+                    f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(f['return_3m'])}</td>"
+                    f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(f['return_1yr'])}</td>"
+                    if include_extra_returns
+                    else ""
+                )
+                + "</tr>"
+            )
+            for f in fund_rows
+        )
+    else:
+        fund_html = f"<tr><td colspan='{fund_colspan}' style='padding:10px;color:#666;text-align:center;'>No mutual fund performance data available.</td></tr>"
+
+    if blogs:
+        blog_html = "\n".join(
+            (
+                "<div style='padding:10px 12px;margin-bottom:8px;background:#fffaf4;border-left:3px solid #ff7a00;'>"
+                f"<div style='font-size:12px;color:#b45100;font-weight:700;text-transform:uppercase;'>{html.escape(b['blog_type'])}</div>"
+                f"<div style='font-size:15px;font-weight:700;margin:2px 0;'>{html.escape(b['heading'])}</div>"
+                f"<div style='font-size:13px;color:#444;'>{html.escape(b['summary'])}</div>"
+                "</div>"
+            )
+            for b in blogs
+        )
+    else:
+        blog_html = "<p style='color:#666;'>No blog posts available.</p>"
+
+    if nav_rows:
+        nav_html = "\n".join(
+            (
+                "<tr>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(row['company_name'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(row['scheme_name'])}</td>"
+                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(row['nav'])}</td>"
+                "</tr>"
+            )
+            for row in nav_rows
+        )
+    else:
+        nav_html = "<tr><td colspan='3' style='padding:10px;color:#666;text-align:center;'>NAV data could not be fetched right now.</td></tr>"
+
+    return (
+        "<div style='margin:0;padding:0;background:#fff7ef;font-family:Arial,Helvetica,sans-serif;color:#222;width:100%;'>"
+        "<div style='width:100%;background:#ffffff;border:1px solid #ffd8b0;overflow:hidden;'>"
+        "<div style='background:linear-gradient(90deg,#ff7a00 0%,#ff9c40 100%);padding:18px 24px;width:100%;box-sizing:border-box;'>"
+        f"<h2 style='margin:0;color:#ffffff;font-size:22px;line-height:1.2;'>{html.escape(header_title)}</h2>"
+        "</div>"
+        "<div style='padding:24px;box-sizing:border-box;'>"
+        f"<p style='margin:0 0 8px 0;font-size:16px;'>Hello <strong>{name}</strong>,</p>"
+        f"<p style='margin:0 0 20px 0;color:#444;'>{intro_html}</p>"
+        f"<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>Market Snapshot ({html.escape(period_label)})</h3>"
+        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;margin-bottom:20px;'>"
+        "<thead><tr style='background:#fff1e3;'>"
+        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Asset</th>"
+        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>Current</th>"
+        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>Previous</th>"
+        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>Change</th>"
+        "</tr></thead>"
+        f"<tbody>{market_html}</tbody>"
+        "</table>"
+        f"<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>Top Mutual Funds ({html.escape(return_label)})</h3>"
+        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;margin-bottom:20px;'>"
+        "<thead><tr style='background:#fff1e3;'>"
+        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Scheme</th>"
+        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Category</th>"
+        f"<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>{html.escape(return_label)}</th>"
+        f"{extra_th}"
+        "</tr></thead>"
+        f"<tbody>{fund_html}</tbody>"
+        "</table>"
+        "<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>Latest Blog Highlights</h3>"
+        f"<div style='margin-bottom:20px;'>{blog_html}</div>"
+        "<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>NAV Highlights (Top 5 AMCs)</h3>"
+        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;'>"
+        "<thead><tr style='background:#fff1e3;'>"
+        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Company</th>"
+        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Scheme</th>"
+        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>NAV</th>"
+        "</tr></thead>"
+        f"<tbody>{nav_html}</tbody>"
+        "</table>"
+        "<p style='margin:16px 0 0 0;'>"
+        "<a href='https://solidwealthindia.com/' style='color:#ff7a00;font-weight:700;text-decoration:none;'>Visit SolidWealth</a>"
+        "</p>"
+        "<p style='margin:18px 0 0 0;color:#555;'>Regards,<br><strong>Solid Wealth Team</strong></p>"
+        "</div>"
+        "</div>"
+        "</div>"
+    )
+
+
+def _fetch_digest_context(days_back, return_field, report_date=None):
+    report_date = report_date or timezone.localdate()
+    try:
+        nav_rows = _fetch_amfi_nav_snapshot(limit=5)
+    except Exception:
+        nav_rows = []
     return {
-        "total": subscribers.count(),
-        "sent": sent_count,
-        "failed": failed_count,
+        "report_date": report_date,
+        "market_rows": _get_market_comparison(days_back, report_date=report_date),
+        "fund_rows": _get_top_funds(return_field, limit=5),
+        "blogs": _get_recent_blogs(days_back, limit=3, report_date=report_date),
+        "nav_rows": nav_rows,
     }
+
+
+def build_weekly_email_body(subscriber, context=None, report_date=None):
+    ctx = context or _fetch_digest_context(7, "return_1w", report_date=report_date)
+    date_text = ctx["report_date"].strftime("%d %b %Y")
+    return _build_digest_body(
+        subscriber=subscriber,
+        intro_line=f"Here is your Solid Wealth Weekly Digest for the week ending {date_text}.",
+        period_label="7-Day Comparison",
+        return_label="1W Return",
+        market_rows=ctx["market_rows"],
+        fund_rows=ctx["fund_rows"],
+        blogs=ctx["blogs"],
+        nav_rows=ctx["nav_rows"],
+    )
+
+
+def build_weekly_email_html(subscriber, context=None, report_date=None):
+    ctx = context or _fetch_digest_context(7, "return_1w", report_date=report_date)
+    date_text = html.escape(ctx["report_date"].strftime("%d %b %Y"))
+    return _build_digest_html(
+        subscriber=subscriber,
+        header_title=WEEKLY_EMAIL_SUBJECT,
+        intro_html=f"Here is your Solid Wealth Weekly Digest for the week ending <strong>{date_text}</strong>.",
+        period_label="7-Day Comparison",
+        return_label="1W Return",
+        market_rows=ctx["market_rows"],
+        fund_rows=ctx["fund_rows"],
+        blogs=ctx["blogs"],
+        nav_rows=ctx["nav_rows"],
+        include_extra_returns=False,
+    )
+
+
+def build_monthly_email_body(subscriber, context=None, report_date=None):
+    ctx = context or _fetch_digest_context(30, "return_1m", report_date=report_date)
+    month_text = ctx["report_date"].strftime("%B %Y")
+    return _build_digest_body(
+        subscriber=subscriber,
+        intro_line=f"Here is your Solid Wealth Monthly Wrap for {month_text}.",
+        period_label="30-Day Comparison",
+        return_label="1M Return",
+        market_rows=ctx["market_rows"],
+        fund_rows=ctx["fund_rows"],
+        blogs=ctx["blogs"],
+        nav_rows=ctx["nav_rows"],
+    )
+
+
+def build_monthly_email_html(subscriber, context=None, report_date=None):
+    ctx = context or _fetch_digest_context(30, "return_1m", report_date=report_date)
+    month_text = html.escape(ctx["report_date"].strftime("%B %Y"))
+    return _build_digest_html(
+        subscriber=subscriber,
+        header_title=MONTHLY_EMAIL_SUBJECT,
+        intro_html=f"Here is your Solid Wealth Monthly Wrap for <strong>{month_text}</strong>.",
+        period_label="30-Day Comparison",
+        return_label="1M Return",
+        market_rows=ctx["market_rows"],
+        fund_rows=ctx["fund_rows"],
+        blogs=ctx["blogs"],
+        nav_rows=ctx["nav_rows"],
+        include_extra_returns=True,
+    )
+
+
+def send_weekly_subscription_emails():
+    subscribers = EmailSubscriber.objects.filter(
+        is_active=True, receive_weekly=True
+    ).order_by("name", "email")
+    report_date = timezone.localdate()
+    context = _fetch_digest_context(7, "return_1w", report_date=report_date)
+    return _send_email_batch(
+        subscribers=subscribers,
+        subject=build_weekly_email_subject(report_date),
+        build_plain_fn=lambda sub: build_weekly_email_body(sub, context=context),
+        build_html_fn=lambda sub: build_weekly_email_html(sub, context=context),
+        from_name=WEEKLY_EMAIL_SUBJECT,
+        tag="WEEKLY",
+    )
+
+
+def send_monthly_subscription_emails():
+    subscribers = EmailSubscriber.objects.filter(
+        is_active=True, receive_monthly=True
+    ).order_by("name", "email")
+    report_date = timezone.localdate()
+    context = _fetch_digest_context(30, "return_1m", report_date=report_date)
+    return _send_email_batch(
+        subscribers=subscribers,
+        subject=build_monthly_email_subject(report_date),
+        build_plain_fn=lambda sub: build_monthly_email_body(sub, context=context),
+        build_html_fn=lambda sub: build_monthly_email_html(sub, context=context),
+        from_name=MONTHLY_EMAIL_SUBJECT,
+        tag="MONTHLY",
+    )
 
 
 FINANCIAL_DISCLAIMER = "The data is AI generated, check it before using it"
