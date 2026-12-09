@@ -5,11 +5,13 @@ from decimal import Decimal, InvalidOperation
 import requests
 from django.core.cache import cache
 from django.db import transaction
+from django.db.models import F, Q
 from django.http import JsonResponse
 from django.utils import timezone
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status
 from rest_framework.generics import ListAPIView, RetrieveAPIView
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -876,10 +878,38 @@ class ChatbotAPIView(APIView):
         return Response(result, status=status.HTTP_200_OK)
 
 
+class OptionalPageNumberPagination(PageNumberPagination):
+    """Page-number pagination that only applies when the client asks for it.
+
+    Requests without ``page`` or ``page_size`` still get the plain list, so
+    existing consumers (the website) keep working unchanged.
+    """
+
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+    def paginate_queryset(self, queryset, request, view=None):
+        params = request.query_params
+        if "page" not in params and "page_size" not in params:
+            return None
+        return super().paginate_queryset(queryset, request, view)
+
+
+FUND_ORDERING_FIELDS = {
+    "scheme_name",
+    "aum_crore",
+    "return_1yr",
+    "return_3yr",
+    "return_5yr",
+}
+
+
 class MutualFundPerformanceListAPIView(ListAPIView):
-    """Return mutual fund performance data filtered by category."""
+    """Return mutual fund performance data, optionally filtered and paginated."""
 
     serializer_class = MutualFundPerformanceSerializer
+    pagination_class = OptionalPageNumberPagination
 
     @extend_schema(
         parameters=[
@@ -890,14 +920,77 @@ class MutualFundPerformanceListAPIView(ListAPIView):
                 description="Category (e.g. Equity: ELSS)",
                 required=False,
             ),
+            OpenApiParameter(
+                "search",
+                OpenApiTypes.STR,
+                OpenApiParameter.QUERY,
+                description="Search scheme name, category or fund manager",
+                required=False,
+            ),
+            OpenApiParameter(
+                "ordering",
+                OpenApiTypes.STR,
+                OpenApiParameter.QUERY,
+                description=(
+                    "Sort field: scheme_name, aum_crore, return_1yr, return_3yr "
+                    "or return_5yr; prefix with '-' for descending. Funds "
+                    "without a value sort last."
+                ),
+                required=False,
+            ),
+            OpenApiParameter(
+                "page",
+                OpenApiTypes.INT,
+                OpenApiParameter.QUERY,
+                description=(
+                    "Page number. When page or page_size is given the response "
+                    "is {count, next, previous, results}; otherwise a plain list."
+                ),
+                required=False,
+            ),
+            OpenApiParameter(
+                "page_size",
+                OpenApiTypes.INT,
+                OpenApiParameter.QUERY,
+                description="Results per page (default 20, max 100)",
+                required=False,
+            ),
         ],
         responses=MutualFundPerformanceSerializer(many=True),
     )
+    def get(self, request, *args, **kwargs):
+        return super().get(request, *args, **kwargs)
+
     def get_queryset(self):
-        category = self.request.query_params.get("category")
+        params = self.request.query_params
+        queryset = MutualFundPerformance.objects.all()
+
+        category = params.get("category")
         if category:
-            return MutualFundPerformance.objects.filter(category=category).order_by("scheme_name")
-        return MutualFundPerformance.objects.all().order_by("scheme_name")
+            queryset = queryset.filter(category=category)
+
+        search = (params.get("search") or "").strip()
+        if search:
+            queryset = queryset.filter(
+                Q(scheme_name__icontains=search)
+                | Q(category__icontains=search)
+                | Q(fund_manager__icontains=search)
+            )
+
+        ordering = (params.get("ordering") or "").strip()
+        field = ordering.lstrip("-")
+        if field in FUND_ORDERING_FIELDS and field != "scheme_name":
+            expression = F(field)
+            primary = (
+                expression.desc(nulls_last=True)
+                if ordering.startswith("-")
+                else expression.asc(nulls_last=True)
+            )
+            return queryset.order_by(primary, "scheme_name", "id")
+        if ordering == "-scheme_name":
+            return queryset.order_by("-scheme_name", "-id")
+        # Stable default order so pages never overlap or skip rows.
+        return queryset.order_by("scheme_name", "id")
 
 
 class MutualFundPerformanceCategoriesAPIView(APIView):

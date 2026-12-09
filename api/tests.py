@@ -436,6 +436,73 @@ class MutualFundPerformanceListApiTests(TestCase):
         self.assertEqual(data[0]["ter_percent"], "1.7500")
 
 
+class MutualFundPerformancePaginationTests(TestCase):
+    def setUp(self):
+        for i in range(25):
+            MutualFundPerformance.objects.create(
+                category="Equity: ELSS" if i % 2 else "Debt: Liquid",
+                scheme_name=f"Fund {i:02d}",
+                return_1yr=None if i == 0 else i,
+                fund_manager="Asha Rao" if i == 7 else "Someone Else",
+            )
+
+    def test_without_page_params_returns_plain_list(self):
+        data = self.client.get("/api/mutual-fund-performance/").json()
+        self.assertIsInstance(data, list)
+        self.assertEqual(len(data), 25)
+
+    def test_paginates_when_page_requested(self):
+        data = self.client.get("/api/mutual-fund-performance/?page=1").json()
+        self.assertEqual(data["count"], 25)
+        self.assertEqual(len(data["results"]), 20)
+        self.assertIsNotNone(data["next"])
+        self.assertIsNone(data["previous"])
+
+        page2 = self.client.get("/api/mutual-fund-performance/?page=2").json()
+        self.assertEqual(len(page2["results"]), 5)
+        self.assertIsNone(page2["next"])
+        names = [f["scheme_name"] for f in data["results"] + page2["results"]]
+        self.assertEqual(len(set(names)), 25)
+
+    def test_page_size_is_capped(self):
+        data = self.client.get(
+            "/api/mutual-fund-performance/?page=1&page_size=5"
+        ).json()
+        self.assertEqual(len(data["results"]), 5)
+        data = self.client.get(
+            "/api/mutual-fund-performance/?page_size=1000"
+        ).json()
+        self.assertEqual(len(data["results"]), 25)
+
+    def test_ordering_descending_puts_missing_values_last(self):
+        data = self.client.get(
+            "/api/mutual-fund-performance/?ordering=-return_1yr&page_size=100"
+        ).json()["results"]
+        self.assertEqual(data[0]["scheme_name"], "Fund 24")
+        self.assertEqual(data[-1]["scheme_name"], "Fund 00")
+
+    def test_unknown_ordering_falls_back_to_name(self):
+        data = self.client.get(
+            "/api/mutual-fund-performance/?ordering=-ber_percent"
+        ).json()
+        self.assertEqual(data[0]["scheme_name"], "Fund 00")
+
+    def test_search_and_category_filters_combine(self):
+        data = self.client.get(
+            "/api/mutual-fund-performance/?search=asha&page=1"
+        ).json()
+        self.assertEqual(data["count"], 1)
+        self.assertEqual(data["results"][0]["scheme_name"], "Fund 07")
+
+        data = self.client.get(
+            "/api/mutual-fund-performance/?category=Equity: ELSS&search=fund 1"
+        ).json()
+        self.assertEqual(
+            {f["scheme_name"] for f in data},
+            {"Fund 11", "Fund 13", "Fund 15", "Fund 17", "Fund 19"},
+        )
+
+
 class MarketSummaryApiTests(TestCase):
     def setUp(self):
         MarketSnapshot.objects.create(
