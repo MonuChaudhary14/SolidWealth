@@ -1,3 +1,4 @@
+from datetime import datetime
 from decimal import Decimal
 
 import pandas as pd
@@ -10,6 +11,7 @@ from .models import (
     MutualFundDataUpload,
     MutualFundPerformance,
     NavEntry,
+    PageVisitLog,
 )
 
 
@@ -84,7 +86,7 @@ class MutualFundDataUploadAdmin(admin.ModelAdmin):
         try:
             # Check if file is .xls or .xlsx
             is_xls = file_path.lower().endswith(".xls")
-            
+
             if is_xls:
                 import xlrd
                 wb = xlrd.open_workbook(file_path)
@@ -293,9 +295,6 @@ class MutualFundPerformanceAdmin(admin.ModelAdmin):
     list_display = ("scheme_name", "category", "rating", "return_1yr", "return_3yr", "sharpe_ratio", "alpha")
     search_fields = ("scheme_name", "category", "rating")
     list_filter = ("category", "rating")
-
-
-from .models import PageVisitLog
 
 
 @admin.register(PageVisitLog)

@@ -52,10 +52,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      # Non-blocking for now: existing code may have lint warnings.
-      # Remove `continue-on-error` once `ruff check .` is clean.
       - name: Lint (ruff)
-        continue-on-error: true
         run: ruff check .
 
       - name: Check for missing migrations
