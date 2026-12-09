@@ -1,5 +1,6 @@
 import random
 from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
 
 import requests
 from django.core.cache import cache
@@ -524,6 +525,42 @@ def _format_inr(val, decimals=2):
         return f"₹{val}"
 
 
+class _DayChange:
+    """Day-over-day % change for a snapshot, from its stored previous closes."""
+
+    def __init__(self, snapshot, usd_inr):
+        self.snapshot = snapshot
+        self.usd_inr = usd_inr
+        self.previous = snapshot.previous_close or {}
+
+    def _prev(self, field):
+        raw = self.previous.get(field)
+        if raw in (None, ""):
+            return None
+        try:
+            return Decimal(str(raw))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _pct(current, previous):
+        if current is None or previous is None or previous == 0:
+            return None
+        return round(float((current - previous) / previous * 100), 2)
+
+    def of(self, field):
+        return self._pct(getattr(self.snapshot, field), self._prev(field))
+
+    def of_inr(self, field):
+        """Change in the INR price of a USD-quoted asset (moves with USD/INR too)."""
+        current_usd = getattr(self.snapshot, field)
+        previous_usd = self._prev(field)
+        if current_usd is None or previous_usd is None:
+            return None
+        previous_rate = self._prev("usd_inr_rate") or self.usd_inr
+        return self._pct(current_usd * self.usd_inr, previous_usd * previous_rate)
+
+
 def _format_points(val, decimals=2):
     if val is None:
         return "-"
@@ -592,6 +629,7 @@ class MarketSummaryAPIView(APIView):
                 )
 
         usd_inr = snapshot.usd_inr_rate or Decimal("83.95")
+        change = _DayChange(snapshot, usd_inr)
         gold_usd = snapshot.gold_price  # USD per gram
         silver_usd = snapshot.silver_price  # USD per gram
         crude_usd = snapshot.crude_oil_price  # USD per barrel
@@ -617,6 +655,7 @@ class MarketSummaryAPIView(APIView):
                 "value": nifty,
                 "unit": "points",
                 "formatted": _format_points(nifty),
+                "change_pct": change.of("nifty_50_value"),
             },
             "sensex": {
                 "symbol": "^BSESN",
@@ -625,6 +664,7 @@ class MarketSummaryAPIView(APIView):
                 "value": sensex,
                 "unit": "points",
                 "formatted": _format_points(sensex),
+                "change_pct": change.of("sensex_value"),
             },
         }
 
@@ -638,6 +678,7 @@ class MarketSummaryAPIView(APIView):
                 "price_per_10g_inr": round(gold_inr_per_10g, 2) if gold_inr_per_10g else None,
                 "price_per_gram_usd": round(gold_usd, 4) if gold_usd else None,
                 "formatted": f"{_format_inr(gold_inr_per_10g)} / 10g" if gold_inr_per_10g else _format_inr(gold_inr_per_gram),
+                "change_pct": change.of_inr("gold_price"),
             },
             "silver": {
                 "symbol": "SI=F",
@@ -648,6 +689,7 @@ class MarketSummaryAPIView(APIView):
                 "price_per_kg_inr": round(silver_inr_per_kg, 2) if silver_inr_per_kg else None,
                 "price_per_gram_usd": round(silver_usd, 4) if silver_usd else None,
                 "formatted": f"{_format_inr(silver_inr_per_kg)} / kg" if silver_inr_per_kg else _format_inr(silver_inr_per_gram),
+                "change_pct": change.of_inr("silver_price"),
             },
         }
 
@@ -660,6 +702,7 @@ class MarketSummaryAPIView(APIView):
                 "value_inr": round(crude_inr_per_barrel, 2) if crude_inr_per_barrel else None,
                 "value_usd": round(crude_usd, 2) if crude_usd else None,
                 "formatted": f"{_format_inr(crude_inr_per_barrel)} / barrel" if crude_inr_per_barrel else "-",
+                "change_pct": change.of_inr("crude_oil_price"),
             },
             "usd_inr": {
                 "symbol": "USDINR=X",
@@ -668,6 +711,7 @@ class MarketSummaryAPIView(APIView):
                 "currency": "INR",
                 "value_inr": round(usd_inr, 2) if usd_inr else None,
                 "formatted": _format_inr(usd_inr),
+                "change_pct": change.of("usd_inr_rate"),
             },
         }
 
@@ -680,6 +724,7 @@ class MarketSummaryAPIView(APIView):
                 "price_in_inr": round(btc_inr, 2) if btc_inr else None,
                 "price_in_usd": round(btc_usd, 2) if btc_usd else None,
                 "formatted": _format_inr(btc_inr),
+                "change_pct": change.of_inr("bitcoin_price"),
             }
         }
 
@@ -885,6 +930,7 @@ class AnalyticsOverviewAPIView(APIView):
     def get(self, request):
         from django.contrib.auth import get_user_model
         from django.db.models import Avg, Count
+
         from .models import EmailSubscriber, PageVisitLog
 
         User = get_user_model()

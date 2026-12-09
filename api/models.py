@@ -118,6 +118,9 @@ class MarketSnapshot(models.Model):
     usd_inr_rate = models.DecimalField(
         max_digits=20, decimal_places=6, null=True, blank=True
     )
+    # Prior trading day's close for each value field above, as decimal strings,
+    # e.g. {"nifty_50_value": "25810.850000"}. Used for day-change percentages.
+    previous_close = models.JSONField(default=dict, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:

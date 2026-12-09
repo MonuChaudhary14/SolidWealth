@@ -334,6 +334,30 @@ class MarketSnapshotTests(TestCase):
         )
 
     @patch("api.services.fetch_market_snapshot_values")
+    def test_update_market_snapshot_stores_previous_close(self, mock_fetch_values):
+        MarketSnapshot.objects.create(
+            snapshot_date=timezone.localdate() - timedelta(days=1),
+            nifty_50_value=22000.00,
+            sensex_value=73000.00,
+        )
+        mock_fetch_values.return_value = {
+            "nifty_50_value": 22500.75,
+            "sensex_value": 74000.25,
+            "previous_close": {"nifty_50_value": Decimal("22400.50")},
+        }
+
+        call_command("update_market_snapshot")
+
+        snapshot = MarketSnapshot.objects.get()
+        # From price history when available, else the replaced day's snapshot.
+        self.assertEqual(
+            Decimal(snapshot.previous_close["nifty_50_value"]), Decimal("22400.50")
+        )
+        self.assertEqual(
+            Decimal(snapshot.previous_close["sensex_value"]), Decimal("73000.00")
+        )
+
+    @patch("api.services.fetch_market_snapshot_values")
     def test_market_snapshot_api_returns_latest_snapshot(self, mock_fetch_values):
         mock_fetch_values.return_value = {
             "gold_price": 3100.00,
@@ -456,6 +480,28 @@ class MarketSummaryApiTests(TestCase):
         # 4. Crypto in INR
         self.assertEqual(data["crypto"]["bitcoin"]["currency"], "INR")
         self.assertAlmostEqual(float(data["crypto"]["bitcoin"]["price_in_inr"]), 7066274.66, places=1)
+
+    def test_market_summary_change_pct_is_null_without_previous_close(self):
+        data = self.client.get("/api/market-summary/").json()
+        self.assertIsNone(data["indices"]["nifty_50"]["change_pct"])
+        self.assertIsNone(data["crypto"]["bitcoin"]["change_pct"])
+
+    def test_market_summary_reports_day_change_pct(self):
+        snapshot = MarketSnapshot.objects.get()
+        snapshot.previous_close = {
+            "nifty_50_value": "25000.00",
+            "gold_price": "138.405746",
+            "usd_inr_rate": "80.00",
+        }
+        snapshot.save()
+
+        data = self.client.get("/api/market-summary/").json()
+        # (25810.85 - 25000) / 25000
+        self.assertEqual(data["indices"]["nifty_50"]["change_pct"], 3.24)
+        self.assertIsNone(data["indices"]["sensex"]["change_pct"])
+        # USD gold flat, rupee moved 80 -> 83.95: INR gold price is up 4.94%.
+        self.assertEqual(data["metals"]["gold"]["change_pct"], 4.94)
+        self.assertEqual(data["macro"]["usd_inr"]["change_pct"], 4.94)
 
     def test_market_summary_category_filter(self):
         response = self.client.get("/api/market-summary/?category=metals")

@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from email.utils import formataddr, parseaddr
 
 import requests
+import yfinance as yf
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
@@ -155,6 +156,26 @@ def _fetch_from_chart_endpoint(ticker_symbol):
     return None
 
 
+def _fetch_previous_close_from_chart(ticker_symbol):
+    """Second-to-last daily close from Yahoo's chart endpoint, if available."""
+    try:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker_symbol}?interval=1d&range=5d"
+        headers = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+        }
+        res = requests.get(url, headers=headers, timeout=10)
+        if res.status_code != 200:
+            return None
+        result = res.json().get("chart", {}).get("result", [{}])[0]
+        closes = result.get("indicators", {}).get("quote", [{}])[0].get("close") or []
+        closes = [c for c in closes if c is not None]
+        if len(closes) >= 2:
+            return _to_decimal(closes[-2])
+    except Exception:
+        pass
+    return None
+
+
 def _fetch_latest_market_value(ticker_symbol):
     try:
         ticker = yf.Ticker(ticker_symbol)
@@ -166,6 +187,35 @@ def _fetch_latest_market_value(ticker_symbol):
     except Exception:
         pass
     return _fetch_from_chart_endpoint(ticker_symbol)
+
+
+def _extract_close_series(history, ticker_symbol):
+    """Non-null daily closes for one ticker from a (possibly batched) download."""
+    if history is None or history.empty:
+        return None
+    try:
+        if getattr(history.columns, "nlevels", 1) > 1:
+            ticker_history = history[ticker_symbol]
+            if (
+                ticker_history is None
+                or ticker_history.empty
+                or "Close" not in ticker_history
+            ):
+                return None
+            return ticker_history["Close"].dropna()
+        if "Close" not in history:
+            return None
+        return history["Close"].dropna()
+    except Exception:
+        return None
+
+
+def _extract_previous_close_value(history, ticker_symbol):
+    """Close of the trading day before the latest one, if available."""
+    close_values = _extract_close_series(history, ticker_symbol)
+    if close_values is None or len(close_values) < 2:
+        return None
+    return _to_decimal(close_values.iloc[-2])
 
 
 def _extract_latest_close_value(history, ticker_symbol):
@@ -212,9 +262,13 @@ def fetch_market_snapshot_values():
         logger.exception("Failed to fetch batched market snapshot values")
         history = None
 
+    previous_close = {}
     if history is not None and not history.empty:
         for field_name, ticker_symbol in MARKET_TICKERS.items():
             values[field_name] = _extract_latest_close_value(history, ticker_symbol)
+            previous_close[field_name] = _extract_previous_close_value(
+                history, ticker_symbol
+            )
 
     for field_name, ticker_symbol in MARKET_TICKERS.items():
         if values.get(field_name) is None:
@@ -225,11 +279,17 @@ def fetch_market_snapshot_values():
                     "Failed to fetch market snapshot value for %s", ticker_symbol
                 )
                 values[field_name] = None
+        if values.get(field_name) is not None and previous_close.get(field_name) is None:
+            previous_close[field_name] = _fetch_previous_close_from_chart(ticker_symbol)
 
     troy_oz = Decimal("31.1034768")
     for field in ["gold_price", "silver_price"]:
         if values.get(field) is not None:
             values[field] = (values[field] / troy_oz).quantize(Decimal("0.000001"))
+        if previous_close.get(field) is not None:
+            previous_close[field] = (previous_close[field] / troy_oz).quantize(
+                Decimal("0.000001")
+            )
 
     # Fallback to previous known values for any still-missing field
     latest_existing = MarketSnapshot.objects.order_by("-snapshot_date", "-created_at").first()
@@ -238,16 +298,37 @@ def fetch_market_snapshot_values():
             if values.get(field) is None:
                 values[field] = getattr(latest_existing, field)
 
+    values["previous_close"] = {
+        field: value for field, value in previous_close.items() if value is not None
+    }
     return values
 
 
 def upsert_market_snapshot(snapshot_date=None):
     snapshot_date = snapshot_date or timezone.localdate()
-    values = fetch_market_snapshot_values()
+    values = dict(fetch_market_snapshot_values())
+    previous_close = dict(values.pop("previous_close", None) or {})
 
     defaults = {k: v for k, v in values.items() if v is not None}
     if not defaults:
         raise ValueError("No market snapshot values could be fetched")
+
+    # Any previous close the price history did not give us falls back to the
+    # stored snapshot from an earlier day, before it is replaced below.
+    earlier = (
+        MarketSnapshot.objects.filter(snapshot_date__lt=snapshot_date)
+        .order_by("-snapshot_date")
+        .first()
+    )
+    if earlier:
+        for field in MARKET_TICKERS:
+            if previous_close.get(field) is None:
+                previous_close[field] = getattr(earlier, field)
+    defaults["previous_close"] = {
+        field: str(value)
+        for field, value in previous_close.items()
+        if value is not None
+    }
 
     with transaction.atomic():
         MarketSnapshot.objects.exclude(snapshot_date=snapshot_date).delete()
