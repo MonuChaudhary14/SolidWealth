@@ -247,3 +247,126 @@ class PageVisitLog(models.Model):
 
     def __str__(self):
         return f"{self.method} {self.path} - {self.status_code} ({self.created_at.strftime('%Y-%m-%d %H:%M:%S')})"
+
+
+class NewsArticle(models.Model):
+    """An original news brief written by the LLM from an RSS headline."""
+
+    CATEGORY_CHOICES = [
+        ("markets", "Markets"),
+        ("mutual_funds", "Mutual Funds"),
+        ("economy", "Economy"),
+        ("personal_finance", "Personal Finance"),
+        ("commodities", "Commodities"),
+    ]
+    STATUS_PUBLISHED = "published"
+    STATUS_HIDDEN = "hidden"
+    STATUS_CHOICES = [(STATUS_PUBLISHED, "Published"), (STATUS_HIDDEN, "Hidden")]
+
+    title = models.CharField(max_length=255)
+    slug = models.SlugField(max_length=120, unique=True)
+    summary = models.TextField()
+    # The full article: 2-4 paragraphs (what happened, background, why it matters).
+    body = models.JSONField(default=list, blank=True)
+    key_points = models.JSONField(default=list, blank=True)
+    investor_impact = models.TextField(blank=True, default="")
+    category = models.CharField(max_length=32, choices=CATEGORY_CHOICES, db_index=True)
+    # 1-10 from the LLM; used with source_count to rank stories for emails.
+    importance = models.PositiveSmallIntegerField(default=5)
+    # How many feeds carried the story; bigger news appears on more sites.
+    source_count = models.PositiveSmallIntegerField(default=1)
+    source_name = models.CharField(max_length=120)
+    # Kept for the admin only; the API never exposes it (no links out).
+    source_url = models.URLField(max_length=1000, blank=True, default="")
+    source_published_at = models.DateTimeField(db_index=True)
+    image_url = models.URLField(max_length=1000, blank=True, default="")
+    image_credit = models.CharField(max_length=255, blank=True, default="")
+    image_credit_url = models.URLField(max_length=1000, blank=True, default="")
+    image_source = models.CharField(max_length=20, blank=True, default="")
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default=STATUS_PUBLISHED, db_index=True
+    )
+    # Pinned articles always make the email picks for their day.
+    pinned = models.BooleanField(default=False)
+    email_pick_date = models.DateField(null=True, blank=True, db_index=True)
+    llm_provider = models.CharField(max_length=40, blank=True, default="")
+    published_at = models.DateTimeField(db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-published_at", "-id"]
+
+    def __str__(self):
+        return self.title
+
+
+class NewsSourceItem(models.Model):
+    """Every RSS item seen: the dedupe record and the queue of stories to write."""
+
+    STATUS_PENDING = "pending"
+    STATUS_WRITTEN = "written"
+    STATUS_DUPLICATE = "duplicate"
+    STATUS_SKIPPED = "skipped"
+    STATUS_FAILED = "failed"
+    STATUS_CHOICES = [
+        (STATUS_PENDING, "Pending"),
+        (STATUS_WRITTEN, "Written"),
+        (STATUS_DUPLICATE, "Duplicate"),
+        (STATUS_SKIPPED, "Skipped (not finance)"),
+        (STATUS_FAILED, "Failed"),
+    ]
+
+    guid = models.CharField(max_length=64, unique=True)
+    source_name = models.CharField(max_length=120, db_index=True)
+    title = models.CharField(max_length=500)
+    snippet = models.TextField(blank=True, default="")
+    link = models.URLField(max_length=1000, blank=True, default="")
+    published_at = models.DateTimeField(db_index=True)
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True
+    )
+    attempts = models.PositiveSmallIntegerField(default=0)
+    # Why the last attempt to write this story was rejected, for the admin.
+    last_error = models.CharField(max_length=255, blank=True, default="")
+    # For duplicates: the item for the same story that gets written.
+    duplicate_of = models.ForeignKey(
+        "self",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="duplicates",
+    )
+    article = models.ForeignKey(
+        NewsArticle, null=True, blank=True, on_delete=models.SET_NULL, related_name="+"
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ["-published_at"]
+
+    def __str__(self):
+        return f"[{self.source_name}] {self.title}"
+
+
+class LLMProviderUsage(models.Model):
+    """Per-provider daily call count and cooldown, so free quotas are respected."""
+
+    provider = models.CharField(max_length=30)
+    date = models.DateField()
+    calls = models.PositiveIntegerField(default=0)
+    failures = models.PositiveIntegerField(default=0)
+    disabled_until = models.DateTimeField(null=True, blank=True)
+    last_error = models.CharField(max_length=255, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-date", "provider"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["provider", "date"], name="unique_llm_usage_per_day"
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.provider} {self.date}: {self.calls} calls"

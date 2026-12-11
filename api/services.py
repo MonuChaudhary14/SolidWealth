@@ -15,6 +15,7 @@ from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from django.utils import timezone
 
+from . import news
 from .models import BlogPost, EmailSubscriber, MarketSnapshot, MutualFundPerformance
 
 DAILY_EMAIL_SUBJECT = "Solid Wealth Daily Report"
@@ -678,6 +679,70 @@ def _email_blog_rows(blogs):
     )
 
 
+def _short_summary(text, limit=160):
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(",.;:") + "…"
+
+
+def _linkable_news(articles):
+    """Articles paired with their page URL; empty until NEWS_PAGE_BASE_URL is set."""
+    pairs = [(a, news.article_page_url(a)) for a in articles or []]
+    return [(a, url) for a, url in pairs if url]
+
+
+def _load_news(loader):
+    try:
+        return _linkable_news(loader())
+    except Exception:
+        logger.exception("Failed to load news for email")
+        return []
+
+
+def _email_news_section(title, subtitle, news_items):
+    if not news_items:
+        return ""
+    rows = []
+    for i, (article, url) in enumerate(news_items):
+        border = f"border-top:1px solid {_E_LINE};" if i else ""
+        thumb = (
+            f"<td width='96' valign='top' style='padding:14px 14px 14px 0;{border}'>"
+            f"<a href='{html.escape(url)}'><img src='{html.escape(article.image_url)}' "
+            "width='96' height='64' alt='' style='display:block;width:96px;height:64px;"
+            "object-fit:cover;border-radius:8px;border:0;'></a></td>"
+            if article.image_url
+            else ""
+        )
+        rows.append(
+            "<tr>"
+            f"{thumb}"
+            f"<td valign='top' style='padding:14px 0;{border}'>"
+            f"<div style='font-size:10px;letter-spacing:1px;text-transform:uppercase;"
+            f"color:{_E_ACCENT};font-weight:800;'>{html.escape(article.get_category_display())}</div>"
+            f"<a href='{html.escape(url)}' style='text-decoration:none;'>"
+            f"<div style='font-size:15px;font-weight:700;color:{_E_INK};margin:3px 0;"
+            f"line-height:1.35;'>{html.escape(article.title)}</div></a>"
+            f"<div style='font-size:13px;color:{_E_MUTED};line-height:1.5;'>"
+            f"{html.escape(_short_summary(article.summary))}</div>"
+            f"<a href='{html.escape(url)}' style='display:inline-block;margin-top:6px;"
+            f"font-size:13px;color:{_E_ACCENT};font-weight:700;text-decoration:none;'>"
+            "Read on SolidWealth &rarr;</a></td>"
+            "</tr>"
+        )
+    return _email_section_title(title, subtitle) + _email_list_block("".join(rows))
+
+
+def _news_text_lines(heading, news_items):
+    if not news_items:
+        return []
+    lines = [heading]
+    for article, url in news_items:
+        lines.append(f"- {article.title}: {url}")
+    lines.append("")
+    return lines
+
+
 def _market_preheader(market_rows):
     return " · ".join(f"{r['label']} {r['change_pct']}" for r in market_rows[:3])
 
@@ -720,7 +785,7 @@ def _previous_month(report_date):
 
 
 def build_daily_email_body(
-    subscriber, nav_rows=None, report_date=None, market_rows=None
+    subscriber, nav_rows=None, report_date=None, market_rows=None, news_items=None
 ):
     report_date = report_date or timezone.localdate()
     name = subscriber.name or "there"
@@ -739,6 +804,7 @@ def build_daily_email_body(
             f"- {r['label']}: {r['current']} ({r['change_pct']})" for r in market_rows
         )
         lines.append("")
+    lines.extend(_news_text_lines("Today's Top News:", news_items))
     lines.append("NAV Snapshot (Top 10 different companies):")
     lines.extend(_format_nav_snapshot_lines(nav_rows))
     lines.extend(
@@ -758,7 +824,7 @@ def build_daily_email_body(
 
 
 def build_daily_email_html(
-    subscriber, nav_rows=None, report_date=None, market_rows=None
+    subscriber, nav_rows=None, report_date=None, market_rows=None, news_items=None
 ):
     report_date = report_date or timezone.localdate()
     date_text = report_date.strftime("%d %b %Y")
@@ -772,6 +838,7 @@ def build_daily_email_html(
     if market_rows:
         inner += _email_section_title("Market Snapshot", "Day change")
         inner += _email_market_tiles(market_rows)
+    inner += _email_news_section("Today's Top News", "On SolidWealth", news_items)
     inner += _email_section_title("NAV Snapshot", "Top 10 different companies")
     inner += _email_list_block(_email_nav_rows(nav_rows))
 
@@ -869,15 +936,24 @@ def send_daily_subscription_emails():
     except Exception:
         logger.exception("Failed to load market rows for daily email")
         market_rows = []
+    news_items = _load_news(lambda: news.get_daily_picks(report_date))
 
     return _send_email_batch(
         subscribers=subscribers,
         subject=build_daily_email_subject(report_date),
         build_plain_fn=lambda sub: build_daily_email_body(
-            sub, nav_rows=nav_rows, report_date=report_date, market_rows=market_rows
+            sub,
+            nav_rows=nav_rows,
+            report_date=report_date,
+            market_rows=market_rows,
+            news_items=news_items,
         ),
         build_html_fn=lambda sub: build_daily_email_html(
-            sub, nav_rows=nav_rows, report_date=report_date, market_rows=market_rows
+            sub,
+            nav_rows=nav_rows,
+            report_date=report_date,
+            market_rows=market_rows,
+            news_items=news_items,
         ),
         from_name=DAILY_EMAIL_SUBJECT,
         tag="DAILY",
@@ -990,6 +1066,7 @@ def _build_digest_body(
     fund_rows,
     blogs,
     nav_rows,
+    news_items=None,
 ):
     name = subscriber.name or "there"
     lines = [
@@ -1016,6 +1093,10 @@ def _build_digest_body(
     else:
         lines.append("- No mutual fund performance data available.")
 
+    if news_items:
+        lines.append("")
+        lines.extend(_news_text_lines("Top Stories of the Week:", news_items))
+        lines.pop()
     lines.extend(["", "3. Latest Blog Highlights:"])
     if blogs:
         for b in blogs:
@@ -1053,6 +1134,7 @@ def _build_digest_html(
     include_extra_returns=False,
     header_label="",
     date_text="",
+    news_items=None,
 ):
     inner = (
         _email_intro(intro_html)
@@ -1060,6 +1142,7 @@ def _build_digest_html(
         + _email_market_tiles(market_rows)
         + _email_section_title("Top Mutual Funds", return_label)
         + _email_list_block(_email_fund_rows(fund_rows, include_extra_returns))
+        + _email_news_section("Top Stories of the Week", "On SolidWealth", news_items)
         + _email_section_title("Latest Blog Highlights")
         + _email_list_block(_email_blog_rows(blogs))
         + _email_section_title("NAV Highlights", "Top 5 AMCs")
@@ -1094,6 +1177,7 @@ def _fetch_digest_context(days_back, return_field, report_date=None):
         "fund_rows": _get_top_funds(return_field, limit=5),
         "blogs": _get_recent_blogs(days_back, limit=3, report_date=report_date),
         "nav_rows": nav_rows,
+        "news_items": _load_news(news.get_weekly_top) if days_back == 7 else [],
     }
 
 
@@ -1109,6 +1193,7 @@ def build_weekly_email_body(subscriber, context=None, report_date=None):
         fund_rows=ctx["fund_rows"],
         blogs=ctx["blogs"],
         nav_rows=ctx["nav_rows"],
+        news_items=ctx.get("news_items"),
     )
 
 
@@ -1125,6 +1210,7 @@ def build_weekly_email_html(subscriber, context=None, report_date=None):
         fund_rows=ctx["fund_rows"],
         blogs=ctx["blogs"],
         nav_rows=ctx["nav_rows"],
+        news_items=ctx.get("news_items"),
         include_extra_returns=False,
         header_label="Weekly Digest",
         date_text=ctx["report_date"].strftime("%d %b %Y"),
@@ -1143,6 +1229,7 @@ def build_monthly_email_body(subscriber, context=None, report_date=None):
         fund_rows=ctx["fund_rows"],
         blogs=ctx["blogs"],
         nav_rows=ctx["nav_rows"],
+        news_items=ctx.get("news_items"),
     )
 
 
@@ -1159,6 +1246,7 @@ def build_monthly_email_html(subscriber, context=None, report_date=None):
         fund_rows=ctx["fund_rows"],
         blogs=ctx["blogs"],
         nav_rows=ctx["nav_rows"],
+        news_items=ctx.get("news_items"),
         include_extra_returns=True,
         header_label="Monthly Wrap",
         date_text=_previous_month(ctx["report_date"]).strftime("%B %Y"),

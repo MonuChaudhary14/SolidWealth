@@ -8,6 +8,7 @@ from .models import (
     MarketSnapshot,
     MutualFundPerformance,
     NavEntry,
+    NewsArticle,
 )
 
 
@@ -216,3 +217,39 @@ class MarketSummarySerializer(serializers.Serializer):
     macro = serializers.DictField()
     crypto = serializers.DictField()
 
+
+
+class NewsArticleSerializer(serializers.ModelSerializer):
+    category_label = serializers.CharField(source="get_category_display")
+    ai_generated = serializers.SerializerMethodField()
+
+    class Meta:
+        model = NewsArticle
+        # source_url is deliberately left out: the site does not link out.
+        fields = [
+            "id",
+            "slug",
+            "title",
+            "summary",
+            "body",
+            "key_points",
+            "investor_impact",
+            "category",
+            "category_label",
+            "source_name",
+            "source_published_at",
+            "published_at",
+            "image_url",
+            "image_credit",
+            "image_credit_url",
+            "ai_generated",
+        ]
+
+    def get_ai_generated(self, obj) -> bool:
+        return True
+
+
+class NewsCategorySerializer(serializers.Serializer):
+    value = serializers.CharField()
+    label = serializers.CharField()
+    count = serializers.IntegerField()

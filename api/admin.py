@@ -7,10 +7,13 @@ from django.contrib import admin
 from .models import (
     BlogPost,
     EmailSubscriber,
+    LLMProviderUsage,
     MarketSnapshot,
     MutualFundDataUpload,
     MutualFundPerformance,
     NavEntry,
+    NewsArticle,
+    NewsSourceItem,
     PageVisitLog,
 )
 
@@ -323,3 +326,70 @@ class PageVisitLogAdmin(admin.ModelAdmin):
     )
     date_hierarchy = "created_at"
 
+
+
+@admin.register(NewsArticle)
+class NewsArticleAdmin(admin.ModelAdmin):
+    list_display = (
+        "title",
+        "category",
+        "status",
+        "importance",
+        "source_count",
+        "pinned",
+        "email_pick_date",
+        "source_name",
+        "llm_provider",
+        "published_at",
+    )
+    list_filter = ("status", "category", "pinned", "source_name", "llm_provider")
+    search_fields = ("title", "summary", "slug")
+    list_editable = ("status", "pinned")
+    readonly_fields = (
+        "slug",
+        "source_name",
+        "source_url",
+        "source_published_at",
+        "llm_provider",
+        "source_count",
+        "created_at",
+        "updated_at",
+    )
+    date_hierarchy = "published_at"
+    actions = ["hide_articles", "publish_articles"]
+
+    @admin.action(description="Hide selected articles")
+    def hide_articles(self, request, queryset):
+        queryset.update(status=NewsArticle.STATUS_HIDDEN)
+
+    @admin.action(description="Publish selected articles")
+    def publish_articles(self, request, queryset):
+        queryset.update(status=NewsArticle.STATUS_PUBLISHED)
+
+
+@admin.register(NewsSourceItem)
+class NewsSourceItemAdmin(admin.ModelAdmin):
+    list_display = (
+        "title",
+        "source_name",
+        "status",
+        "attempts",
+        "last_error",
+        "published_at",
+    )
+    list_filter = ("status", "source_name")
+    search_fields = ("title", "snippet", "last_error")
+    raw_id_fields = ("duplicate_of", "article")
+
+
+@admin.register(LLMProviderUsage)
+class LLMProviderUsageAdmin(admin.ModelAdmin):
+    list_display = (
+        "provider",
+        "date",
+        "calls",
+        "failures",
+        "disabled_until",
+        "last_error",
+    )
+    list_filter = ("provider", "date")

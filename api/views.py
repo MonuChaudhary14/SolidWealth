@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 import requests
 from django.core.cache import cache
 from django.db import transaction
-from django.db.models import F, Q
+from django.db.models import Count, F, Q
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
@@ -24,6 +24,7 @@ from .models import (
     MarketSnapshot,
     MutualFundPerformance,
     NavEntry,
+    NewsArticle,
 )
 from .serializers import (
     BlogPostSerializer,
@@ -36,6 +37,8 @@ from .serializers import (
     MutualFundCategorySerializer,
     MutualFundPerformanceSerializer,
     NavEntrySerializer,
+    NewsArticleSerializer,
+    NewsCategorySerializer,
 )
 from .services import (
     get_subscriber_for_unsubscribe_token,
@@ -1204,3 +1207,83 @@ class AnalyticsOverviewAPIView(APIView):
             status=status.HTTP_200_OK,
         )
 
+
+
+class NewsPagination(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 50
+
+
+def _published_news():
+    return NewsArticle.objects.filter(status=NewsArticle.STATUS_PUBLISHED)
+
+
+class NewsArticleListAPIView(ListAPIView):
+    """Latest news briefs from the last 30 days, newest first (paginated)."""
+
+    serializer_class = NewsArticleSerializer
+    pagination_class = NewsPagination
+
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                "category",
+                OpenApiTypes.STR,
+                OpenApiParameter.QUERY,
+                description="markets, mutual_funds, economy, personal_finance or commodities",
+                required=False,
+            ),
+            OpenApiParameter(
+                "search",
+                OpenApiTypes.STR,
+                OpenApiParameter.QUERY,
+                description="Search title and summary",
+                required=False,
+            ),
+        ]
+    )
+    def get(self, request, *args, **kwargs):
+        return super().get(request, *args, **kwargs)
+
+    def get_queryset(self):
+        from .news import LIST_WINDOW
+
+        qs = _published_news().filter(published_at__gte=timezone.now() - LIST_WINDOW)
+        category = self.request.query_params.get("category", "").strip()
+        if category:
+            qs = qs.filter(category=category)
+        search = self.request.query_params.get("search", "").strip()
+        if search:
+            qs = qs.filter(Q(title__icontains=search) | Q(summary__icontains=search))
+        return qs
+
+
+class NewsArticleDetailAPIView(RetrieveAPIView):
+    """One news brief by slug; reachable for a year so email links keep working."""
+
+    serializer_class = NewsArticleSerializer
+    lookup_field = "slug"
+
+    def get_queryset(self):
+        return _published_news()
+
+
+class NewsCategoriesAPIView(APIView):
+    """News categories with how many articles each has in the last 30 days."""
+
+    @extend_schema(responses=NewsCategorySerializer(many=True))
+    def get(self, request):
+        from .news import LIST_WINDOW
+
+        counts = dict(
+            _published_news()
+            .filter(published_at__gte=timezone.now() - LIST_WINDOW)
+            .values_list("category")
+            .annotate(n=Count("id"))
+        )
+        data = [
+            {"value": value, "label": label, "count": counts.get(value, 0)}
+            for value, label in NewsArticle.CATEGORY_CHOICES
+        ]
+        return Response(NewsCategorySerializer(data, many=True).data)

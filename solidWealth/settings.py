@@ -150,6 +150,20 @@ CRONJOBS = [
     ("0 6 * * *", "django.core.management.call_command", ["fetch_nav"]),
     # Before the daily email, once yesterday's closes are final.
     ("30 6 * * *", "django.core.management.call_command", ["update_market_snapshot"]),
+    # News: the main run picks the daily email's top stories before 07:00;
+    # the midday and evening runs only add fresh stories to the website.
+    (
+        "15 6 * * *",
+        "django.core.management.call_command",
+        ["fetch_news"],
+        {"max_articles": 15, "select_picks": True},
+    ),
+    (
+        "0 13,19 * * *",
+        "django.core.management.call_command",
+        ["fetch_news"],
+        {"max_articles": 5},
+    ),
     (
         "0 7 * * *",
         "django.core.management.call_command",
