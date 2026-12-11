@@ -10,7 +10,8 @@ from email.utils import formataddr, parseaddr
 import requests
 import yfinance as yf
 from django.conf import settings
-from django.core.mail import send_mail
+from django.core import signing
+from django.core.mail import EmailMultiAlternatives
 from django.db import transaction
 from django.utils import timezone
 
@@ -33,7 +34,7 @@ def build_weekly_email_subject(report_date=None):
 
 def build_monthly_email_subject(report_date=None):
     report_date = report_date or timezone.localdate()
-    return f"{MONTHLY_EMAIL_SUBJECT} – {report_date.strftime('%B %Y')}"
+    return f"{MONTHLY_EMAIL_SUBJECT} – {_previous_month(report_date).strftime('%B %Y')}"
 AMFI_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 logger = logging.getLogger(__name__)
 MARKET_TICKERS = {
@@ -376,81 +377,407 @@ def upsert_subscriber(
     return subscriber, created
 
 
-def build_daily_email_body(subscriber, nav_rows=None, report_date=None):
+# ---------------------------------------------------------------------------
+# Email design ("Market Brief"): table-based 600px layout with inline styles
+# so it renders consistently in Gmail, Outlook and Apple Mail.
+# ---------------------------------------------------------------------------
+EMAIL_SITE_URL = "https://solidwealthindia.com/"
+# Public URL of the logo image; when unset the header shows the wordmark only.
+EMAIL_LOGO_URL = os.getenv("EMAIL_LOGO_URL", "")
+# Public URL of the unsubscribe endpoint (api/unsubscribe/); each email links
+# to it with a signed per-subscriber token. Set it empty to leave the link out.
+EMAIL_UNSUBSCRIBE_URL = os.getenv(
+    "EMAIL_UNSUBSCRIBE_URL", "https://backend.solidwealthindia.com/api/unsubscribe/"
+)
+_UNSUBSCRIBE_SALT = "api.email-unsubscribe"
+
+
+def make_unsubscribe_token(subscriber):
+    return signing.dumps(subscriber.pk, salt=_UNSUBSCRIBE_SALT, compress=True)
+
+
+def build_unsubscribe_url(subscriber):
+    if not EMAIL_UNSUBSCRIBE_URL or getattr(subscriber, "pk", None) is None:
+        return ""
+    return f"{EMAIL_UNSUBSCRIBE_URL}?token={make_unsubscribe_token(subscriber)}"
+
+
+def get_subscriber_for_unsubscribe_token(token):
+    """The subscriber a token was signed for, or None if it is invalid."""
+    try:
+        subscriber_id = signing.loads(token or "", salt=_UNSUBSCRIBE_SALT)
+    except signing.BadSignature:
+        return None
+    return EmailSubscriber.objects.filter(pk=subscriber_id).first()
+
+
+def unsubscribe_by_token(token):
+    """Deactivate the subscriber the token was signed for.
+
+    Returns the subscriber, or None when the token is invalid or the
+    subscriber no longer exists.
+    """
+    subscriber = get_subscriber_for_unsubscribe_token(token)
+    if subscriber and subscriber.is_active:
+        subscriber.is_active = False
+        subscriber.save(update_fields=["is_active", "updated_at"])
+    return subscriber
+
+_E_BG = "#f3f4f6"
+_E_CARD = "#ffffff"
+_E_INK = "#111827"
+_E_MUTED = "#6b7280"
+_E_LINE = "#e5e7eb"
+_E_ACCENT = "#ff8a00"
+_E_UP = ("#15803d", "#dcfce7")
+_E_DOWN = ("#b91c1c", "#fee2e2")
+_E_FLAT = ("#4b5563", "#f3f4f6")
+_E_FONT = "-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif"
+_E_NUM = "font-variant-numeric:tabular-nums;"
+_E_TILE_COUNT = 4
+
+
+def _email_pill(change_text, is_positive):
+    if is_positive is True:
+        (fg, bg), arrow = _E_UP, "&#9650; "
+    elif is_positive is False:
+        (fg, bg), arrow = _E_DOWN, "&#9660; "
+    else:
+        (fg, bg), arrow = _E_FLAT, ""
+    text = html.escape(str(change_text).lstrip("+"))
+    return (
+        f"<span style='display:inline-block;padding:3px 8px;border-radius:999px;"
+        f"background:{bg};color:{fg};font-size:12px;font-weight:700;{_E_NUM}'>"
+        f"{arrow}{text}</span>"
+    )
+
+
+def _email_section_title(title, subtitle=None):
+    sub = (
+        f"<span style='color:{_E_MUTED};font-weight:400;font-size:13px;'>"
+        f"&nbsp;&middot;&nbsp;{html.escape(subtitle)}</span>"
+        if subtitle
+        else ""
+    )
+    return (
+        "<tr><td class='px' style='padding:28px 32px 10px 32px;'>"
+        f"<div style='font-size:11px;color:{_E_ACCENT};font-weight:700;margin-bottom:4px;'>&#9632;</div>"
+        f"<div style='font-size:18px;font-weight:700;color:{_E_INK};'>{html.escape(title)}{sub}</div>"
+        "</td></tr>"
+    )
+
+
+def _email_list_block(rows_html):
+    return (
+        "<tr><td class='px' style='padding:0 32px;'>"
+        f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0'>{rows_html}</table>"
+        "</td></tr>"
+    )
+
+
+def _email_intro(intro_html):
+    return (
+        "<tr><td class='px' style='padding:8px 32px 0 32px;font-size:15px;"
+        f"line-height:1.6;color:#374151;'>{intro_html}</td></tr>"
+    )
+
+
+def _email_empty_row(message, colspan=1):
+    return (
+        f"<tr><td colspan='{colspan}' style='padding:16px 0;color:{_E_MUTED};"
+        f"text-align:center;'>{html.escape(message)}</td></tr>"
+    )
+
+
+def _email_shell(
+    document_title,
+    header_label,
+    date_text,
+    preheader,
+    name,
+    inner_rows,
+    unsubscribe_url="",
+):
+    logo = (
+        f"<img src='{html.escape(EMAIL_LOGO_URL)}' width='21' height='34' alt='SolidWealth' "
+        "style='vertical-align:middle;border:0;margin-right:8px;'>"
+        if EMAIL_LOGO_URL
+        else ""
+    )
+    unsubscribe = (
+        f"<br><a href='{html.escape(unsubscribe_url)}' style='color:{_E_MUTED};'>"
+        "Unsubscribe</a>"
+        if unsubscribe_url
+        else ""
+    )
+    return (
+        "<!DOCTYPE html><html lang='en'><head>"
+        "<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='color-scheme' content='light only'>"
+        f"<title>{html.escape(document_title)}</title>"
+        "<style>@media only screen and (max-width:620px){"
+        ".container{width:100% !important;}"
+        ".px{padding-left:20px !important;padding-right:20px !important;}"
+        ".tile{display:inline-block !important;width:50% !important;box-sizing:border-box;}"
+        ".hide-sm{display:none !important;}"
+        "}</style></head>"
+        f"<body style='margin:0;padding:0;background:{_E_BG};'>"
+        "<div style='display:none;max-height:0;overflow:hidden;opacity:0;'>"
+        f"{html.escape(preheader)}</div>"
+        f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0' "
+        f"style='background:{_E_BG};font-family:{_E_FONT};'>"
+        "<tr><td align='center' style='padding:24px 12px;'>"
+        "<table role='presentation' class='container' width='600' cellpadding='0' cellspacing='0' "
+        f"style='width:600px;max-width:600px;background:{_E_CARD};border-radius:12px;"
+        f"overflow:hidden;border:1px solid {_E_LINE};'>"
+        # header
+        f"<tr><td class='px' style='padding:22px 32px;border-bottom:3px solid {_E_ACCENT};'>"
+        "<table role='presentation' width='100%' cellpadding='0' cellspacing='0'><tr>"
+        f"<td valign='middle'>{logo}"
+        f"<span style='vertical-align:middle;font-size:18px;font-weight:800;color:{_E_INK};'>"
+        f"Solid<span style='color:{_E_ACCENT};'>Wealth</span></span></td>"
+        f"<td align='right' valign='middle' style='font-size:12px;color:{_E_MUTED};'>"
+        f"<div style='font-weight:700;color:{_E_INK};'>{html.escape(header_label)}</div>"
+        f"{html.escape(date_text)}</td>"
+        "</tr></table></td></tr>"
+        # greeting
+        "<tr><td class='px' style='padding:26px 32px 0 32px;'>"
+        f"<div style='font-size:22px;font-weight:700;color:{_E_INK};'>Hello {html.escape(name)},</div>"
+        "</td></tr>"
+        f"{inner_rows}"
+        # CTA + sign-off
+        "<tr><td class='px' align='center' style='padding:30px 32px 8px 32px;'>"
+        f"<a href='{EMAIL_SITE_URL}' style='display:inline-block;background:{_E_ACCENT};color:#ffffff;"
+        "text-decoration:none;font-weight:700;font-size:15px;padding:12px 28px;border-radius:8px;'>"
+        "Visit SolidWealth &rarr;</a></td></tr>"
+        f"<tr><td class='px' style='padding:22px 32px 28px 32px;font-size:14px;color:{_E_MUTED};'>"
+        f"Regards,<br><strong style='color:{_E_INK};'>Solid Wealth Team</strong></td></tr>"
+        # footer
+        f"<tr><td class='px' style='padding:20px 32px;background:#fafafa;border-top:1px solid {_E_LINE};"
+        "font-size:11px;line-height:1.6;color:#9ca3af;'>"
+        "Mutual fund investments are subject to market risks. Read all scheme related documents "
+        "carefully. Past performance is not indicative of future returns.<br><br>"
+        f"You're receiving this because you subscribed at "
+        f"<a href='{EMAIL_SITE_URL}' style='color:{_E_MUTED};'>solidwealthindia.com</a>."
+        f"{unsubscribe}</td></tr>"
+        "</table></td></tr></table></body></html>"
+    )
+
+
+def _email_nav_rows(nav_rows):
+    if not nav_rows:
+        return _email_empty_row("NAV data could not be fetched right now.", colspan=2)
+    out = []
+    for i, row in enumerate(nav_rows):
+        border = f"border-top:1px solid {_E_LINE};" if i else ""
+        out.append(
+            "<tr>"
+            f"<td style='padding:12px 12px 12px 0;{border}'>"
+            f"<div style='font-size:14px;font-weight:600;color:{_E_INK};'>{html.escape(row['company_name'])}</div>"
+            f"<div style='font-size:12px;color:{_E_MUTED};margin-top:2px;'>{html.escape(row['scheme_name'])}</div></td>"
+            f"<td align='right' valign='middle' style='padding:12px 0;{border}font-size:15px;"
+            f"font-weight:700;color:{_E_INK};{_E_NUM}white-space:nowrap;'>"
+            f"&#8377;{html.escape(row['nav'])}</td>"
+            "</tr>"
+        )
+    return "".join(out)
+
+
+def _email_market_tiles(market_rows):
+    if not market_rows:
+        return _email_list_block(_email_empty_row("No market snapshot data available."))
+    cells = "".join(
+        f"<td class='tile' width='25%' valign='top' style='padding:6px;'>"
+        f"<div style='border:1px solid {_E_LINE};border-radius:10px;padding:14px 12px;'>"
+        f"<div style='font-size:12px;color:{_E_MUTED};font-weight:600;'>{html.escape(r['label'])}</div>"
+        f"<div style='font-size:19px;font-weight:800;color:{_E_INK};margin:6px 0 8px 0;"
+        f"{_E_NUM}white-space:nowrap;'>{html.escape(r['current'])}</div>"
+        f"{_email_pill(r['change_pct'], r['is_positive'])}</div></td>"
+        for r in market_rows[:_E_TILE_COUNT]
+    )
+    out = (
+        "<tr><td class='px' style='padding:4px 26px 0 26px;'>"
+        f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0'><tr>{cells}</tr></table>"
+        "</td></tr>"
+    )
+    rest = market_rows[_E_TILE_COUNT:]
+    if rest:
+        rows = []
+        for i, r in enumerate(rest):
+            border = f"border-top:1px solid {_E_LINE};" if i else ""
+            rows.append(
+                "<tr>"
+                f"<td style='padding:10px 0;{border}font-size:14px;color:{_E_INK};font-weight:600;'>{html.escape(r['label'])}</td>"
+                f"<td class='hide-sm' align='right' style='padding:10px 12px;{border}font-size:12px;"
+                f"color:{_E_MUTED};{_E_NUM}'>prev {html.escape(r['previous'])}</td>"
+                f"<td align='right' style='padding:10px 12px;{border}font-size:14px;font-weight:700;"
+                f"color:{_E_INK};{_E_NUM}'>{html.escape(r['current'])}</td>"
+                f"<td align='right' style='padding:10px 0;{border}width:90px;'>"
+                f"{_email_pill(r['change_pct'], r['is_positive'])}</td>"
+                "</tr>"
+            )
+        out += (
+            "<tr><td class='px' style='padding:12px 32px 0 32px;'>"
+            f"<table role='presentation' width='100%' cellpadding='0' cellspacing='0'>{''.join(rows)}</table>"
+            "</td></tr>"
+        )
+    return out
+
+
+def _email_fund_rows(fund_rows, include_extra_returns):
+    if not fund_rows:
+        return _email_empty_row("No mutual fund performance data available.", colspan=3)
+    out = []
+    for i, f in enumerate(fund_rows, 1):
+        border = f"border-top:1px solid {_E_LINE};" if i > 1 else ""
+        badge_bg, badge_fg = ("#fff3e6", _E_ACCENT) if i == 1 else ("#f3f4f6", _E_MUTED)
+        extra = (
+            f"<div style='font-size:11px;color:{_E_MUTED};margin-top:4px;{_E_NUM}'>"
+            f"3M {html.escape(f['return_3m'])} &middot; 1Y {html.escape(f['return_1yr'])}</div>"
+            if include_extra_returns
+            else ""
+        )
+        out.append(
+            "<tr>"
+            f"<td width='34' valign='top' style='padding:14px 0;{border}'>"
+            f"<div style='width:24px;height:24px;line-height:24px;border-radius:6px;text-align:center;"
+            f"background:{badge_bg};color:{badge_fg};font-size:12px;font-weight:800;'>{i}</div></td>"
+            f"<td valign='top' style='padding:14px 8px 14px 0;{border}'>"
+            f"<div style='font-size:14px;font-weight:600;color:{_E_INK};line-height:1.35;'>{html.escape(f['scheme_name'])}</div>"
+            f"<div style='margin-top:4px;'><span style='display:inline-block;font-size:11px;color:{_E_MUTED};"
+            f"border:1px solid {_E_LINE};border-radius:4px;padding:1px 6px;'>{html.escape(f['category'])}</span></div></td>"
+            f"<td align='right' valign='top' style='padding:14px 0;{border}white-space:nowrap;'>"
+            f"<div style='font-size:17px;font-weight:800;color:{_E_UP[0]};{_E_NUM}'>{html.escape(f['return_pct'])}</div>"
+            f"{extra}</td>"
+            "</tr>"
+        )
+    return "".join(out)
+
+
+def _email_blog_rows(blogs):
+    if not blogs:
+        return _email_empty_row("No blog posts available.")
+    return "".join(
+        "<tr><td style='padding:0 0 10px 0;'>"
+        f"<a href='{EMAIL_SITE_URL}' style='text-decoration:none;display:block;border:1px solid {_E_LINE};"
+        "border-radius:10px;padding:14px 16px;'>"
+        f"<div style='font-size:10px;letter-spacing:1px;text-transform:uppercase;color:{_E_ACCENT};"
+        f"font-weight:800;'>{html.escape(b['blog_type'])}</div>"
+        f"<div style='font-size:15px;font-weight:700;color:{_E_INK};margin:4px 0;line-height:1.35;'>"
+        f"{html.escape(b['heading'])}</div>"
+        f"<div style='font-size:13px;color:{_E_MUTED};line-height:1.5;'>{html.escape(b['summary'])}</div>"
+        f"<div style='font-size:13px;color:{_E_ACCENT};font-weight:700;margin-top:8px;'>Read more &rarr;</div>"
+        "</a></td></tr>"
+        for b in blogs
+    )
+
+
+def _market_preheader(market_rows):
+    return " · ".join(f"{r['label']} {r['change_pct']}" for r in market_rows[:3])
+
+
+def _get_daily_market_rows(report_date=None):
+    """Latest snapshot vs the prior trading day's close stored on it."""
+    report_date = report_date or timezone.localdate()
+    latest = (
+        MarketSnapshot.objects.filter(snapshot_date__lte=report_date)
+        .order_by("-snapshot_date", "-created_at")
+        .first()
+    )
+    if not latest:
+        return []
+    previous_close = latest.previous_close or {}
+    rows = []
+    for field_name, label in DIGEST_MARKET_METRICS:
+        cur_val = getattr(latest, field_name)
+        if cur_val is None:
+            continue
+        prev_val = _to_decimal(previous_close.get(field_name))
+        change_pct = None
+        if prev_val is not None and prev_val != 0:
+            change_pct = ((cur_val - prev_val) / prev_val) * Decimal("100")
+        rows.append(
+            {
+                "label": label,
+                "current": f"{cur_val:,.2f}",
+                "previous": f"{prev_val:,.2f}" if prev_val is not None else "—",
+                "change_pct": f"{change_pct:+.2f}%" if change_pct is not None else "—",
+                "is_positive": change_pct >= 0 if change_pct is not None else None,
+            }
+        )
+    return rows
+
+
+def _previous_month(report_date):
+    """The month a monthly wrap sent on report_date covers (the one before it)."""
+    return report_date.replace(day=1) - timedelta(days=1)
+
+
+def build_daily_email_body(
+    subscriber, nav_rows=None, report_date=None, market_rows=None
+):
     report_date = report_date or timezone.localdate()
     name = subscriber.name or "there"
     nav_rows = nav_rows or []
+    market_rows = market_rows or []
 
     lines = [
         f"Hello {name},",
         "",
         f"Here is your Solid Wealth report dated {report_date.strftime('%d %b %Y')}.",
         "",
-        "NAV Snapshot (Top 10 different companies):",
     ]
+    if market_rows:
+        lines.append("Market Snapshot (day change):")
+        lines.extend(
+            f"- {r['label']}: {r['current']} ({r['change_pct']})" for r in market_rows
+        )
+        lines.append("")
+    lines.append("NAV Snapshot (Top 10 different companies):")
     lines.extend(_format_nav_snapshot_lines(nav_rows))
     lines.extend(
         [
             "",
-            "Visit SolidWealth: https://solidwealthindia.com/",
+            f"Visit SolidWealth: {EMAIL_SITE_URL}",
             "",
             "Regards,",
             "Solid Wealth Team",
         ]
     )
+    unsubscribe_url = build_unsubscribe_url(subscriber)
+    if unsubscribe_url:
+        lines.extend(["", f"Unsubscribe: {unsubscribe_url}"])
 
     return "\n".join(lines)
 
 
-def build_daily_email_html(subscriber, nav_rows=None, report_date=None):
+def build_daily_email_html(
+    subscriber, nav_rows=None, report_date=None, market_rows=None
+):
     report_date = report_date or timezone.localdate()
-    name = html.escape(subscriber.name or "there")
     date_text = report_date.strftime("%d %b %Y")
     nav_rows = nav_rows or []
+    market_rows = market_rows or []
 
-    if nav_rows:
-        row_html = "\n".join(
-            (
-                "<tr>"
-                f"<td style='padding:10px;border-bottom:1px solid #ffe4cc;color:#222;'>{html.escape(row['company_name'])}</td>"
-                f"<td style='padding:10px;border-bottom:1px solid #ffe4cc;color:#222;'>{html.escape(row['scheme_name'])}</td>"
-                f"<td style='padding:10px;border-bottom:1px solid #ffe4cc;color:#222;text-align:right;'>{html.escape(row['nav'])}</td>"
-                "</tr>"
-            )
-            for row in nav_rows
-        )
-    else:
-        row_html = (
-            "<tr><td colspan='3' style='padding:12px;color:#666;text-align:center;'>"
-            "NAV data could not be fetched right now."
-            "</td></tr>"
-        )
+    inner = _email_intro(
+        f"Here's your daily brief for <strong>{html.escape(date_text)}</strong>: "
+        "how markets moved and the latest NAVs across top fund houses."
+    )
+    if market_rows:
+        inner += _email_section_title("Market Snapshot", "Day change")
+        inner += _email_market_tiles(market_rows)
+    inner += _email_section_title("NAV Snapshot", "Top 10 different companies")
+    inner += _email_list_block(_email_nav_rows(nav_rows))
 
-    return (
-        "<div style='margin:0;padding:0;background:#fff7ef;font-family:Arial,Helvetica,sans-serif;color:#222;width:100%;'>"
-        "<div style='width:100%;background:#ffffff;border:1px solid #ffd8b0;overflow:hidden;'>"
-        "<div style='background:linear-gradient(90deg,#ff7a00 0%,#ff9c40 100%);padding:18px 24px;width:100%;box-sizing:border-box;'>"
-        "<h2 style='margin:0;color:#ffffff;font-size:22px;line-height:1.2;'>Solid Wealth Daily Report</h2>"
-        "</div>"
-        "<div style='padding:24px;box-sizing:border-box;'>"
-        f"<p style='margin:0 0 8px 0;font-size:16px;'>Hello <strong>{name}</strong>,</p>"
-        f"<p style='margin:0 0 18px 0;color:#444;'>Here is your Solid Wealth report dated <strong>{date_text}</strong>.</p>"
-        "<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:18px;'>NAV Snapshot (Top 10 different companies)</h3>"
-        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;'>"
-        "<thead><tr style='background:#fff1e3;'>"
-        "<th style='padding:10px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Company</th>"
-        "<th style='padding:10px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Scheme</th>"
-        "<th style='padding:10px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>NAV</th>"
-        "</tr></thead>"
-        f"<tbody>{row_html}</tbody>"
-        "</table>"
-        "<p style='margin:16px 0 0 0;'>"
-        "<a href='https://solidwealthindia.com/' style='color:#ff7a00;font-weight:700;text-decoration:none;'>Visit SolidWealth</a>"
-        "</p>"
-        "<p style='margin:18px 0 0 0;color:#555;'>Regards,<br><strong>Solid Wealth Team</strong></p>"
-        "</div>"
-        "</div>"
-        "</div>"
+    preheader = _market_preheader(market_rows) or f"Your NAV brief for {date_text}"
+    return _email_shell(
+        document_title=build_daily_email_subject(report_date),
+        header_label="Daily Report",
+        date_text=date_text,
+        preheader=preheader,
+        name=subscriber.name or "there",
+        inner_rows=inner,
+        unsubscribe_url=build_unsubscribe_url(subscriber),
     )
 
 
@@ -493,14 +820,21 @@ def _send_email_batch(
 
     for subscriber in subscribers:
         try:
-            send_mail(
+            headers = {}
+            unsubscribe_url = build_unsubscribe_url(subscriber)
+            if unsubscribe_url:
+                # One-click unsubscribe (RFC 8058), shown by Gmail and Yahoo.
+                headers["List-Unsubscribe"] = f"<{unsubscribe_url}>"
+                headers["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+            message = EmailMultiAlternatives(
                 subject=subject,
-                message=build_plain_fn(subscriber),
-                html_message=build_html_fn(subscriber),
+                body=build_plain_fn(subscriber),
                 from_email=from_email,
-                recipient_list=[subscriber.email],
-                fail_silently=False,
+                to=[subscriber.email],
+                headers=headers,
             )
+            message.attach_alternative(build_html_fn(subscriber), "text/html")
+            message.send(fail_silently=False)
             sent_count += 1
             email_logger.info("SENT [%s] %s", tag, subscriber.email)
         except Exception:
@@ -524,15 +858,20 @@ def send_daily_subscription_emails():
         nav_rows = _fetch_amfi_nav_snapshot(limit=10)
     except Exception:
         nav_rows = []
+    try:
+        market_rows = _get_daily_market_rows(report_date=report_date)
+    except Exception:
+        logger.exception("Failed to load market rows for daily email")
+        market_rows = []
 
     return _send_email_batch(
         subscribers=subscribers,
         subject=build_daily_email_subject(report_date),
         build_plain_fn=lambda sub: build_daily_email_body(
-            sub, nav_rows=nav_rows, report_date=report_date
+            sub, nav_rows=nav_rows, report_date=report_date, market_rows=market_rows
         ),
         build_html_fn=lambda sub: build_daily_email_html(
-            sub, nav_rows=nav_rows, report_date=report_date
+            sub, nav_rows=nav_rows, report_date=report_date, market_rows=market_rows
         ),
         from_name=DAILY_EMAIL_SUBJECT,
         tag="DAILY",
@@ -693,6 +1032,9 @@ def _build_digest_body(
             "Solid Wealth Team",
         ]
     )
+    unsubscribe_url = build_unsubscribe_url(subscriber)
+    if unsubscribe_url:
+        lines.extend(["", f"Unsubscribe: {unsubscribe_url}"])
     return "\n".join(lines)
 
 
@@ -707,126 +1049,34 @@ def _build_digest_html(
     blogs,
     nav_rows,
     include_extra_returns=False,
+    header_label="",
+    date_text="",
 ):
-    name = html.escape(subscriber.name or "there")
-
-    if market_rows:
-        market_html = "\n".join(
-            (
-                "<tr>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(r['label'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(r['current'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(r['previous'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;font-weight:700;color:{'#15803d' if r['is_positive'] else ('#b91c1c' if r['is_positive'] is False else '#444')};'>{html.escape(r['change_pct'])}</td>"
-                "</tr>"
-            )
-            for r in market_rows
-        )
-    else:
-        market_html = "<tr><td colspan='4' style='padding:10px;color:#666;text-align:center;'>No market snapshot data available.</td></tr>"
-
-    extra_th = (
-        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>3M</th>"
-        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>1Y</th>"
-        if include_extra_returns
-        else ""
+    inner = (
+        _email_intro(intro_html)
+        + _email_section_title("Market Snapshot", period_label)
+        + _email_market_tiles(market_rows)
+        + _email_section_title("Top Mutual Funds", return_label)
+        + _email_list_block(_email_fund_rows(fund_rows, include_extra_returns))
+        + _email_section_title("Latest Blog Highlights")
+        + _email_list_block(_email_blog_rows(blogs))
+        + _email_section_title("NAV Highlights", "Top 5 AMCs")
+        + _email_list_block(_email_nav_rows(nav_rows))
     )
-    fund_colspan = 5 if include_extra_returns else 3
+
+    preheader_parts = [_market_preheader(market_rows)] if market_rows else []
     if fund_rows:
-        fund_html = "\n".join(
-            (
-                "<tr>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(f['scheme_name'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;color:#555;'>{html.escape(f['category'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;font-weight:700;color:#15803d;'>{html.escape(f['return_pct'])}</td>"
-                + (
-                    f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(f['return_3m'])}</td>"
-                    f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(f['return_1yr'])}</td>"
-                    if include_extra_returns
-                    else ""
-                )
-                + "</tr>"
-            )
-            for f in fund_rows
+        preheader_parts.append(
+            f"Top fund: {fund_rows[0]['scheme_name']} {fund_rows[0]['return_pct']}"
         )
-    else:
-        fund_html = f"<tr><td colspan='{fund_colspan}' style='padding:10px;color:#666;text-align:center;'>No mutual fund performance data available.</td></tr>"
-
-    if blogs:
-        blog_html = "\n".join(
-            (
-                "<div style='padding:10px 12px;margin-bottom:8px;background:#fffaf4;border-left:3px solid #ff7a00;'>"
-                f"<div style='font-size:12px;color:#b45100;font-weight:700;text-transform:uppercase;'>{html.escape(b['blog_type'])}</div>"
-                f"<div style='font-size:15px;font-weight:700;margin:2px 0;'>{html.escape(b['heading'])}</div>"
-                f"<div style='font-size:13px;color:#444;'>{html.escape(b['summary'])}</div>"
-                "</div>"
-            )
-            for b in blogs
-        )
-    else:
-        blog_html = "<p style='color:#666;'>No blog posts available.</p>"
-
-    if nav_rows:
-        nav_html = "\n".join(
-            (
-                "<tr>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(row['company_name'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;'>{html.escape(row['scheme_name'])}</td>"
-                f"<td style='padding:9px;border-bottom:1px solid #ffe4cc;text-align:right;'>{html.escape(row['nav'])}</td>"
-                "</tr>"
-            )
-            for row in nav_rows
-        )
-    else:
-        nav_html = "<tr><td colspan='3' style='padding:10px;color:#666;text-align:center;'>NAV data could not be fetched right now.</td></tr>"
-
-    return (
-        "<div style='margin:0;padding:0;background:#fff7ef;font-family:Arial,Helvetica,sans-serif;color:#222;width:100%;'>"
-        "<div style='width:100%;background:#ffffff;border:1px solid #ffd8b0;overflow:hidden;'>"
-        "<div style='background:linear-gradient(90deg,#ff7a00 0%,#ff9c40 100%);padding:18px 24px;width:100%;box-sizing:border-box;'>"
-        f"<h2 style='margin:0;color:#ffffff;font-size:22px;line-height:1.2;'>{html.escape(header_title)}</h2>"
-        "</div>"
-        "<div style='padding:24px;box-sizing:border-box;'>"
-        f"<p style='margin:0 0 8px 0;font-size:16px;'>Hello <strong>{name}</strong>,</p>"
-        f"<p style='margin:0 0 20px 0;color:#444;'>{intro_html}</p>"
-        f"<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>Market Snapshot ({html.escape(period_label)})</h3>"
-        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;margin-bottom:20px;'>"
-        "<thead><tr style='background:#fff1e3;'>"
-        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Asset</th>"
-        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>Current</th>"
-        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>Previous</th>"
-        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>Change</th>"
-        "</tr></thead>"
-        f"<tbody>{market_html}</tbody>"
-        "</table>"
-        f"<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>Top Mutual Funds ({html.escape(return_label)})</h3>"
-        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;margin-bottom:20px;'>"
-        "<thead><tr style='background:#fff1e3;'>"
-        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Scheme</th>"
-        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Category</th>"
-        f"<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>{html.escape(return_label)}</th>"
-        f"{extra_th}"
-        "</tr></thead>"
-        f"<tbody>{fund_html}</tbody>"
-        "</table>"
-        "<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>Latest Blog Highlights</h3>"
-        f"<div style='margin-bottom:20px;'>{blog_html}</div>"
-        "<h3 style='margin:0 0 10px 0;color:#ff7a00;font-size:17px;'>NAV Highlights (Top 5 AMCs)</h3>"
-        "<table style='width:100%;border-collapse:collapse;background:#fff;border:1px solid #ffd8b0;'>"
-        "<thead><tr style='background:#fff1e3;'>"
-        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Company</th>"
-        "<th style='padding:9px;text-align:left;color:#b45100;border-bottom:1px solid #ffd8b0;'>Scheme</th>"
-        "<th style='padding:9px;text-align:right;color:#b45100;border-bottom:1px solid #ffd8b0;'>NAV</th>"
-        "</tr></thead>"
-        f"<tbody>{nav_html}</tbody>"
-        "</table>"
-        "<p style='margin:16px 0 0 0;'>"
-        "<a href='https://solidwealthindia.com/' style='color:#ff7a00;font-weight:700;text-decoration:none;'>Visit SolidWealth</a>"
-        "</p>"
-        "<p style='margin:18px 0 0 0;color:#555;'>Regards,<br><strong>Solid Wealth Team</strong></p>"
-        "</div>"
-        "</div>"
-        "</div>"
+    return _email_shell(
+        document_title=header_title,
+        header_label=header_label or header_title,
+        date_text=date_text,
+        preheader=" · ".join(preheader_parts) or header_title,
+        name=subscriber.name or "there",
+        inner_rows=inner,
+        unsubscribe_url=build_unsubscribe_url(subscriber),
     )
 
 
@@ -874,12 +1124,14 @@ def build_weekly_email_html(subscriber, context=None, report_date=None):
         blogs=ctx["blogs"],
         nav_rows=ctx["nav_rows"],
         include_extra_returns=False,
+        header_label="Weekly Digest",
+        date_text=ctx["report_date"].strftime("%d %b %Y"),
     )
 
 
 def build_monthly_email_body(subscriber, context=None, report_date=None):
     ctx = context or _fetch_digest_context(30, "return_1m", report_date=report_date)
-    month_text = ctx["report_date"].strftime("%B %Y")
+    month_text = _previous_month(ctx["report_date"]).strftime("%B %Y")
     return _build_digest_body(
         subscriber=subscriber,
         intro_line=f"Here is your Solid Wealth Monthly Wrap for {month_text}.",
@@ -894,7 +1146,7 @@ def build_monthly_email_body(subscriber, context=None, report_date=None):
 
 def build_monthly_email_html(subscriber, context=None, report_date=None):
     ctx = context or _fetch_digest_context(30, "return_1m", report_date=report_date)
-    month_text = html.escape(ctx["report_date"].strftime("%B %Y"))
+    month_text = html.escape(_previous_month(ctx["report_date"]).strftime("%B %Y"))
     return _build_digest_html(
         subscriber=subscriber,
         header_title=MONTHLY_EMAIL_SUBJECT,
@@ -906,6 +1158,8 @@ def build_monthly_email_html(subscriber, context=None, report_date=None):
         blogs=ctx["blogs"],
         nav_rows=ctx["nav_rows"],
         include_extra_returns=True,
+        header_label="Monthly Wrap",
+        date_text=_previous_month(ctx["report_date"]).strftime("%B %Y"),
     )
 
 

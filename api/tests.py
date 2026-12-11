@@ -195,16 +195,42 @@ class DailyEmailCommandTests(TestCase):
         self.assertTrue(mail.outbox[0].alternatives)
         html_content = mail.outbox[0].alternatives[0][0]
         self.assertIn("Solid Wealth Daily Report", html_content)
-        self.assertIn("linear-gradient(90deg,#ff7a00 0%,#ff9c40 100%)", html_content)
-        self.assertIn("NAV Snapshot (Top 10 different companies)", html_content)
+        self.assertIn("NAV Snapshot", html_content)
+        self.assertIn("Top 10 different companies", html_content)
         self.assertIn("href='https://solidwealthindia.com/'", html_content)
-        self.assertIn(">Visit SolidWealth<", html_content)
-        self.assertIn(
-            "width:100%;background:#ffffff;border:1px solid #ffd8b0;overflow:hidden;",
-            html_content,
-        )
+        self.assertIn("width='600'", html_content)
+        self.assertIn("subject to market risks", html_content)
+        self.assertIn(">Visit SolidWealth &rarr;<", html_content)
+        self.assertNotIn("linear-gradient", html_content)
         self.assertNotIn("Date</th>", html_content)
         self.assertIn("Company | Scheme | NAV", mail.outbox[0].body)
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        DEFAULT_FROM_EMAIL="noreply@test.local",
+    )
+    @patch("api.services._fetch_amfi_nav_snapshot", return_value=[])
+    def test_daily_email_shows_market_tiles_with_day_change(self, _mock_nav):
+        MarketSnapshot.objects.create(
+            snapshot_date=timezone.localdate(),
+            nifty_50_value=Decimal("25250.00"),
+            sensex_value=Decimal("82000.00"),
+            previous_close={
+                "nifty_50_value": "25000.000000",
+                "sensex_value": "82820.000000",
+            },
+        )
+        EmailSubscriber.objects.create(name="John", email="john@example.com")
+
+        call_command("send_daily_subscription_emails")
+
+        self.assertEqual(len(mail.outbox), 1)
+        html_content = mail.outbox[0].alternatives[0][0]
+        self.assertIn("Market Snapshot", html_content)
+        self.assertIn("25,250.00", html_content)
+        self.assertIn("1.00%", html_content)  # Nifty up 1%
+        self.assertIn("&#9660; -0.99%", html_content)  # Sensex down
+        self.assertIn("Nifty 50: 25,250.00 (+1.00%)", mail.outbox[0].body)
 
 
 class ChatbotApiTests(TestCase):
@@ -706,8 +732,83 @@ class WeeklyAndMonthlyEmailTests(TestCase):
             monthly_recipients, {"all@example.com", "monthly@example.com"}
         )
         self.assertIn("Solid Wealth Monthly Wrap", mail.outbox[0].subject)
+        covered_month = (
+            timezone.localdate().replace(day=1) - timedelta(days=1)
+        ).strftime("%B %Y")
+        self.assertTrue(mail.outbox[0].subject.endswith(covered_month))
         self.assertIn("30-Day Comparison", mail.outbox[0].body)
         self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
+
+
+class UnsubscribeTests(TestCase):
+    def setUp(self):
+        from .services import make_unsubscribe_token
+
+        self.subscriber = EmailSubscriber.objects.create(
+            name="Jane", email="jane@example.com"
+        )
+        self.token = make_unsubscribe_token(self.subscriber)
+
+    def test_get_shows_confirmation_without_unsubscribing(self):
+        response = self.client.get("/api/unsubscribe/", {"token": self.token})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "jane@example.com")
+        self.assertContains(response, "<form method='post'")
+        self.subscriber.refresh_from_db()
+        self.assertTrue(self.subscriber.is_active)
+
+    def test_post_from_confirmation_form_unsubscribes(self):
+        response = self.client.post("/api/unsubscribe/", {"token": self.token})
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "unsubscribed")
+        self.subscriber.refresh_from_db()
+        self.assertFalse(self.subscriber.is_active)
+
+    def test_one_click_post_with_token_in_query_unsubscribes(self):
+        response = self.client.post(
+            f"/api/unsubscribe/?token={self.token}",
+            data="List-Unsubscribe=One-Click",
+            content_type="application/x-www-form-urlencoded",
+        )
+        self.assertEqual(response.status_code, 200)
+        self.subscriber.refresh_from_db()
+        self.assertFalse(self.subscriber.is_active)
+
+    def test_tampered_or_missing_token_is_rejected(self):
+        for params in ({"token": self.token + "x"}, {"token": "abc"}, {}):
+            response = self.client.post("/api/unsubscribe/", params)
+            self.assertEqual(response.status_code, 400)
+        self.subscriber.refresh_from_db()
+        self.assertTrue(self.subscriber.is_active)
+
+    def test_resubscribing_reactivates(self):
+        self.client.post("/api/unsubscribe/", {"token": self.token})
+        response = self.client.post(
+            "/api/subscribers/",
+            data=json.dumps({"name": "Jane", "email": "jane@example.com"}),
+            content_type="application/json",
+        )
+        self.assertIn(response.status_code, (200, 201))
+        self.subscriber.refresh_from_db()
+        self.assertTrue(self.subscriber.is_active)
+
+    @override_settings(
+        EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+        DEFAULT_FROM_EMAIL="noreply@test.local",
+    )
+    @patch("api.services._fetch_amfi_nav_snapshot", return_value=[])
+    def test_emails_carry_unsubscribe_link_and_headers(self, _mock_nav):
+        call_command("send_daily_subscription_emails")
+        self.assertEqual(len(mail.outbox), 1)
+        message = mail.outbox[0]
+        url = f"https://backend.solidwealthindia.com/api/unsubscribe/?token={self.token}"
+        self.assertEqual(message.extra_headers["List-Unsubscribe"], f"<{url}>")
+        self.assertEqual(
+            message.extra_headers["List-Unsubscribe-Post"],
+            "List-Unsubscribe=One-Click",
+        )
+        self.assertIn(f"Unsubscribe: {url}", message.body)
+        self.assertIn(f"href='{url}'", message.alternatives[0][0])
 
 
 class PrometheusUserMetricsTests(TestCase):

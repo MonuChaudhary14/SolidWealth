@@ -144,25 +144,30 @@ CSRF_TRUSTED_ORIGINS = [
 ]
 
 
+# Times are IST: the container's system clock is set to Asia/Kolkata in the
+# Dockerfile, so cron reads these in the same zone as TIME_ZONE above.
 CRONJOBS = [
-    ("30 0 * * *", "django.core.management.call_command", ["fetch_nav"]),
-    ("0 6 * * *", "django.core.management.call_command", ["update_market_snapshot"]),
+    ("0 6 * * *", "django.core.management.call_command", ["fetch_nav"]),
+    # Before the daily email, once yesterday's closes are final.
+    ("30 6 * * *", "django.core.management.call_command", ["update_market_snapshot"]),
     (
-        "30 1 * * *",
+        "0 7 * * *",
         "django.core.management.call_command",
         ["send_daily_subscription_emails"],
     ),
     (
-        "0 2 * * 1",
+        "30 7 * * 1",
         "django.core.management.call_command",
         ["send_weekly_subscription_emails"],
     ),
     (
-        "15 2 1 * *",
+        "45 7 1 * *",
         "django.core.management.call_command",
         ["send_monthly_subscription_emails"],
     ),
 ]
+# Send cron job output to the container's stdout so it shows in `docker logs`.
+CRONTAB_COMMAND_SUFFIX = ">> /proc/1/fd/1 2>&1"
 EMAIL_BACKEND = os.getenv(
     "EMAIL_BACKEND", "django.core.mail.backends.smtp.EmailBackend"
 )

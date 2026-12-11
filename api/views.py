@@ -1,3 +1,4 @@
+import html
 import random
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -6,8 +7,10 @@ import requests
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import F, Q
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_http_methods
 from drf_spectacular.utils import OpenApiParameter, OpenApiTypes, extend_schema
 from rest_framework import status
 from rest_framework.generics import ListAPIView, RetrieveAPIView
@@ -34,7 +37,12 @@ from .serializers import (
     MutualFundPerformanceSerializer,
     NavEntrySerializer,
 )
-from .services import process_chatbot_message, upsert_subscriber
+from .services import (
+    get_subscriber_for_unsubscribe_token,
+    process_chatbot_message,
+    unsubscribe_by_token,
+    upsert_subscriber,
+)
 
 AMFI_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
 FEATURED_BLOG_COUNT = 4
@@ -43,6 +51,76 @@ FEATURED_BLOG_ROTATION_INTERVAL = timedelta(days=7)
 
 def health_check(request):
     return JsonResponse({"status": "ok"})
+
+
+def _unsubscribe_page(title, message, body_html="", status_code=200):
+    page = (
+        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<meta name='robots' content='noindex'>"
+        f"<title>{html.escape(title)} – SolidWealth</title></head>"
+        "<body style='margin:0;background:#f3f4f6;font-family:-apple-system,"
+        "BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#111827;'>"
+        "<div style='max-width:440px;margin:64px auto;padding:0 16px;'>"
+        "<div style='background:#fff;border:1px solid #e5e7eb;border-top:3px solid #ff8a00;"
+        "border-radius:12px;padding:32px;text-align:center;'>"
+        "<div style='font-size:18px;font-weight:800;margin-bottom:20px;'>"
+        "Solid<span style='color:#ff8a00;'>Wealth</span></div>"
+        f"<h1 style='font-size:20px;margin:0 0 10px;'>{html.escape(title)}</h1>"
+        f"<p style='font-size:15px;line-height:1.6;color:#4b5563;margin:0;'>{message}</p>"
+        f"{body_html}"
+        "</div></div></body></html>"
+    )
+    return HttpResponse(page, status=status_code)
+
+
+@csrf_exempt  # the signed token authorises the request; mail clients POST without CSRF
+@require_http_methods(["GET", "POST"])
+def unsubscribe(request):
+    """Unsubscribe from all SolidWealth emails via a signed link.
+
+    GET shows a confirmation button, so link scanners that open URLs do not
+    unsubscribe anyone. POST unsubscribes, from that button or from a mail
+    client's one-click List-Unsubscribe (RFC 8058), which sends the token in
+    the query string.
+    """
+    token = request.POST.get("token") or request.GET.get("token", "")
+    if request.method == "POST":
+        subscriber = unsubscribe_by_token(token)
+    else:
+        subscriber = get_subscriber_for_unsubscribe_token(token)
+
+    if subscriber is None:
+        return _unsubscribe_page(
+            "Link not valid",
+            "This unsubscribe link is invalid or incomplete. Please use the "
+            "link from one of our latest emails.",
+            status_code=400,
+        )
+
+    email = html.escape(subscriber.email)
+    if request.method == "POST" or not subscriber.is_active:
+        return _unsubscribe_page(
+            "You're unsubscribed",
+            f"<strong>{email}</strong> will no longer receive SolidWealth emails. "
+            "You can subscribe again anytime on "
+            "<a href='https://solidwealthindia.com/' style='color:#ff8a00;'>"
+            "solidwealthindia.com</a>.",
+        )
+
+    form = (
+        "<form method='post' style='margin-top:24px;'>"
+        f"<input type='hidden' name='token' value='{html.escape(token)}'>"
+        "<button type='submit' style='background:#ff8a00;color:#fff;border:0;"
+        "border-radius:8px;padding:12px 28px;font-size:15px;font-weight:700;"
+        "cursor:pointer;'>Unsubscribe</button></form>"
+    )
+    return _unsubscribe_page(
+        "Unsubscribe from SolidWealth emails?",
+        f"<strong>{email}</strong> will stop receiving our daily, weekly and "
+        "monthly emails.",
+        body_html=form,
+    )
 
 
 def try_parse_date(s):
