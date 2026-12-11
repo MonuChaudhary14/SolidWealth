@@ -756,6 +756,33 @@ class WeeklyAndMonthlyEmailTests(TestCase):
         self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
 
 
+class MarketComparisonHistoryTests(TestCase):
+    def test_change_is_blank_until_a_full_period_of_history_exists(self):
+        from .services import _get_market_comparison
+
+        today = timezone.localdate()
+        MarketSnapshot.objects.create(
+            snapshot_date=today - timedelta(days=3),
+            nifty_50_value=Decimal("24000.00"),
+        )
+        MarketSnapshot.objects.create(
+            snapshot_date=today, nifty_50_value=Decimal("25000.00")
+        )
+
+        row = _get_market_comparison(7, report_date=today)[0]
+        self.assertEqual(row["current"], "25,000.00")
+        self.assertEqual(row["previous"], "—")
+        self.assertEqual(row["change_pct"], "—")
+        self.assertIsNone(row["is_positive"])
+
+        MarketSnapshot.objects.create(
+            snapshot_date=today - timedelta(days=7),
+            nifty_50_value=Decimal("20000.00"),
+        )
+        row = _get_market_comparison(7, report_date=today)[0]
+        self.assertEqual(row["change_pct"], "+25.00%")
+
+
 class UnsubscribeTests(TestCase):
     def setUp(self):
         from .services import make_unsubscribe_token

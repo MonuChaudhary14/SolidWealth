@@ -905,18 +905,14 @@ def _get_market_comparison(days_back, report_date=None):
     if not latest:
         return []
 
+    # Compare only against a snapshot at least days_back old. Without enough
+    # history, changes show "—" rather than a shorter period under this label.
     target_date = report_date - timedelta(days=days_back)
     previous = (
         MarketSnapshot.objects.filter(snapshot_date__lte=target_date)
         .order_by("-snapshot_date")
         .first()
     )
-    if not previous:
-        previous = (
-            MarketSnapshot.objects.filter(snapshot_date__lt=latest.snapshot_date)
-            .order_by("snapshot_date")
-            .first()
-        )
 
     rows = []
     for field_name, label in DIGEST_MARKET_METRICS:
