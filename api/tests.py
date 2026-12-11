@@ -329,9 +329,20 @@ class MarketSnapshotTests(TestCase):
         self.assertEqual(snapshot.usd_inr_rate, Decimal("83.12"))
 
     @patch("api.services.fetch_market_snapshot_values")
-    def test_update_market_snapshot_command_replaces_previous_day_snapshot(
+    def test_update_market_snapshot_keeps_history_and_prunes_old_snapshots(
         self, mock_fetch_values
     ):
+        from .services import MARKET_SNAPSHOT_RETENTION_DAYS
+
+        today = timezone.localdate()
+        MarketSnapshot.objects.create(
+            snapshot_date=today - timedelta(days=MARKET_SNAPSHOT_RETENTION_DAYS + 1),
+            nifty_50_value=20000.00,
+        )
+        MarketSnapshot.objects.create(
+            snapshot_date=today - timedelta(days=30),
+            nifty_50_value=21000.00,
+        )
         MarketSnapshot.objects.create(
             snapshot_date=timezone.localdate() - timedelta(days=1),
             gold_price=2800.00,
@@ -354,9 +365,10 @@ class MarketSnapshotTests(TestCase):
 
         call_command("update_market_snapshot")
 
-        self.assertEqual(MarketSnapshot.objects.count(), 1)
-        self.assertTrue(
-            MarketSnapshot.objects.filter(snapshot_date=timezone.localdate()).exists()
+        kept = set(MarketSnapshot.objects.values_list("snapshot_date", flat=True))
+        self.assertEqual(
+            kept,
+            {today, today - timedelta(days=1), today - timedelta(days=30)},
         )
 
     @patch("api.services.fetch_market_snapshot_values")
@@ -374,7 +386,7 @@ class MarketSnapshotTests(TestCase):
 
         call_command("update_market_snapshot")
 
-        snapshot = MarketSnapshot.objects.get()
+        snapshot = MarketSnapshot.objects.get(snapshot_date=timezone.localdate())
         # From price history when available, else the replaced day's snapshot.
         self.assertEqual(
             Decimal(snapshot.previous_close["nifty_50_value"]), Decimal("22400.50")
@@ -723,6 +735,8 @@ class WeeklyAndMonthlyEmailTests(TestCase):
         self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
         self.assertIn("SIP Strategy for Volatile Markets", mail.outbox[0].body)
         self.assertIn("HDFC Mutual Fund", mail.outbox[0].body)
+        # Nifty 25,500 now vs 25,000 seven days ago.
+        self.assertIn("Nifty 50: 25,500.00 (+2.00% vs 25,000.00)", mail.outbox[0].body)
 
         mail.outbox.clear()
         call_command("send_monthly_subscription_emails")
@@ -737,6 +751,8 @@ class WeeklyAndMonthlyEmailTests(TestCase):
         ).strftime("%B %Y")
         self.assertTrue(mail.outbox[0].subject.endswith(covered_month))
         self.assertIn("30-Day Comparison", mail.outbox[0].body)
+        # Nifty 25,500 now vs 24,000 thirty days ago.
+        self.assertIn("Nifty 50: 25,500.00 (+6.25% vs 24,000.00)", mail.outbox[0].body)
         self.assertIn("Alpha Bluechip Fund", mail.outbox[0].body)
 
 

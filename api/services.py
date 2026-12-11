@@ -36,6 +36,9 @@ def build_monthly_email_subject(report_date=None):
     report_date = report_date or timezone.localdate()
     return f"{MONTHLY_EMAIL_SUBJECT} – {_previous_month(report_date).strftime('%B %Y')}"
 AMFI_URL = "https://portal.amfiindia.com/spages/NAVAll.txt"
+# Daily snapshots are kept this long so the weekly and monthly emails can
+# compare against older days; anything older is pruned on each update.
+MARKET_SNAPSHOT_RETENTION_DAYS = 400
 logger = logging.getLogger(__name__)
 MARKET_TICKERS = {
     "gold_price": "GC=F",
@@ -332,7 +335,10 @@ def upsert_market_snapshot(snapshot_date=None):
     }
 
     with transaction.atomic():
-        MarketSnapshot.objects.exclude(snapshot_date=snapshot_date).delete()
+        MarketSnapshot.objects.filter(
+            snapshot_date__lt=snapshot_date
+            - timedelta(days=MARKET_SNAPSHOT_RETENTION_DAYS)
+        ).delete()
         snapshot, created = MarketSnapshot.objects.update_or_create(
             snapshot_date=snapshot_date,
             defaults=defaults,
