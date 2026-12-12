@@ -25,7 +25,7 @@ from django.db.models import Count
 from django.utils import timezone
 from django.utils.text import slugify
 
-from . import llm
+from . import llm, push
 from .models import NewsArticle, NewsSourceItem
 
 logger = logging.getLogger(__name__)
@@ -672,6 +672,8 @@ def run_news_cycle(max_articles=15, select_picks=False):
             summary["rejected"] += rejected
         if select_picks:
             summary["email_picks"] = len(select_daily_picks(now=now))
+        # The run's single most important new story goes to the app.
+        summary["push"] = push.push_top_story(since=now, now=timezone.now())
         summary.update(cleanup(now=now))
     finally:
         cache.delete(LOCK_KEY)

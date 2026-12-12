@@ -3,6 +3,7 @@ djangorestframework==3.17.1
 django-cors-headers==4.9.0
 psycopg[binary]==3.3.4
 requests==2.33.1
+google-auth==2.63.5
 django-crontab==0.7.1
 gunicorn==20.1.0
 python-dotenv==1.1.1

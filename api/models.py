@@ -289,6 +289,8 @@ class NewsArticle(models.Model):
     # Pinned articles always make the email picks for their day.
     pinned = models.BooleanField(default=False)
     email_pick_date = models.DateField(null=True, blank=True, db_index=True)
+    # When the story was sent to the app as a push notification, if ever.
+    pushed_at = models.DateTimeField(null=True, blank=True)
     llm_provider = models.CharField(max_length=40, blank=True, default="")
     published_at = models.DateTimeField(db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)

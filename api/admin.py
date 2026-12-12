@@ -2,8 +2,9 @@ from datetime import datetime
 from decimal import Decimal
 
 import pandas as pd
-from django.contrib import admin
+from django.contrib import admin, messages
 
+from . import push
 from .models import (
     BlogPost,
     EmailSubscriber,
@@ -338,6 +339,7 @@ class NewsArticleAdmin(admin.ModelAdmin):
         "source_count",
         "pinned",
         "email_pick_date",
+        "pushed_at",
         "source_name",
         "llm_provider",
         "published_at",
@@ -352,11 +354,12 @@ class NewsArticleAdmin(admin.ModelAdmin):
         "source_published_at",
         "llm_provider",
         "source_count",
+        "pushed_at",
         "created_at",
         "updated_at",
     )
     date_hierarchy = "published_at"
-    actions = ["hide_articles", "publish_articles"]
+    actions = ["hide_articles", "publish_articles", "send_push"]
 
     @admin.action(description="Hide selected articles")
     def hide_articles(self, request, queryset):
@@ -365,6 +368,30 @@ class NewsArticleAdmin(admin.ModelAdmin):
     @admin.action(description="Publish selected articles")
     def publish_articles(self, request, queryset):
         queryset.update(status=NewsArticle.STATUS_PUBLISHED)
+
+    @admin.action(description="Send push notification to the app (one story)")
+    def send_push(self, request, queryset):
+        # One at a time: every install gets each push, so they must be rare.
+        if queryset.count() != 1:
+            self.message_user(request, "Select exactly one story to push.", messages.WARNING)
+            return
+        article = queryset.get()
+        if article.status != NewsArticle.STATUS_PUBLISHED:
+            self.message_user(request, "Only published stories can be pushed.", messages.WARNING)
+            return
+        if not push.is_configured():
+            self.message_user(
+                request,
+                "Push is not set up: set FIREBASE_CREDENTIALS_FILE or FIREBASE_CREDENTIALS_JSON.",
+                messages.ERROR,
+            )
+            return
+        try:
+            push.push_article(article)
+        except push.PushError as exc:
+            self.message_user(request, f"Push failed: {exc}", messages.ERROR)
+            return
+        self.message_user(request, f"Pushed “{article.title}” to the app.", messages.SUCCESS)
 
 
 @admin.register(NewsSourceItem)
